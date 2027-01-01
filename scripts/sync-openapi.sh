@@ -11,11 +11,13 @@
 # Env:
 #   OPENAPI_BRANCH  override the forge branch (e.g. a Rel19-draft-TSG114 branch);
 #                   the destination directory still follows REL.
+#   OPENAPI_COMMIT  fetch exactly this commit (40 hex digits) instead of the branch
+#                   head, for reproducible runs; the branch is then only recorded.
 
 set -euo pipefail
 
 usage() {
-	echo "usage: $0 [REL]   (REL: Rel-19 (default), Rel-17, ... ; optional env OPENAPI_BRANCH)" >&2
+	echo "usage: $0 [REL]   (REL: Rel-19 (default), Rel-17, ... ; optional env OPENAPI_BRANCH, OPENAPI_COMMIT)" >&2
 	exit 2
 }
 
@@ -29,6 +31,11 @@ else
 fi
 REL="Rel-$NN"
 BRANCH="${OPENAPI_BRANCH:-REL-$NN}"
+COMMIT="${OPENAPI_COMMIT:-}"
+if [ -n "$COMMIT" ] && ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+	echo "error: OPENAPI_COMMIT must be a full 40-hex commit id" >&2
+	usage
+fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEST="$ROOT/specs/3gpp-openapi/$REL"
@@ -37,8 +44,20 @@ trap 'rm -rf "$TMP"' EXIT
 
 REPO="https://forge.3gpp.org/rep/all/5G_APIs.git"
 
-echo "==> cloning $REPO (branch $BRANCH)"
-git clone --quiet --depth 1 --branch "$BRANCH" "$REPO" "$TMP/5G_APIs"
+if [ -n "$COMMIT" ]; then
+	echo "==> fetching $REPO (commit $COMMIT)"
+	git init --quiet "$TMP/5G_APIs"
+	git -C "$TMP/5G_APIs" fetch --quiet --depth 1 "$REPO" "$COMMIT"
+	git -C "$TMP/5G_APIs" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+	got=$(git -C "$TMP/5G_APIs" rev-parse HEAD)
+	if [ "$got" != "$COMMIT" ]; then
+		echo "error: fetched $got, wanted $COMMIT" >&2
+		exit 1
+	fi
+else
+	echo "==> cloning $REPO (branch $BRANCH)"
+	git clone --quiet --depth 1 --branch "$BRANCH" "$REPO" "$TMP/5G_APIs"
+fi
 
 shopt -s nullglob
 files=("$TMP"/5G_APIs/*.yaml)

@@ -11,7 +11,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -23,11 +26,12 @@ import (
 type BSFClient interface {
 	// RegisterBinding sends POST /nbsf-management/v1/pcfBindings with the given
 	// PcfBindingRequest body. On success (201) it returns the bindingId parsed from
-	// the Location header tail. On 403 EXISTING_BINDING_INFO_FOUND the existing
-	// binding is treated as idempotent and a best-effort extraction of the bindingId
-	// from the response body is attempted. Any other failure returns an error.
+	// the Location header tail. On 403 it returns an empty bindingId and a
+	// *BindingRejectedError: a bindingId in the 403 body is never adopted, since
+	// deleting it later could remove another PCF's binding. Any other failure
+	// returns a different error.
 	//
-	// Ref: TS 29.521 §5.2.2.2
+	// Ref: TS 29.521 §4.2.2.2
 	RegisterBinding(ctx context.Context, binding *PcfBindingRequest) (bindingID string, err error)
 
 	// DeregisterBinding sends DELETE /nbsf-management/v1/pcfBindings/{bindingId}.
@@ -37,7 +41,7 @@ type BSFClient interface {
 	DeregisterBinding(ctx context.Context, bindingID string) error
 }
 
-// PcfBindingRequest is the subset of TS 29.521 §6.2.6 PcfBinding sent by the PCF
+// PcfBindingRequest is the subset of TS 29.521 §5.6.2.2 PcfBinding sent by the PCF
 // when registering a new binding. BindingID is not set by the requester; it is
 // assigned and returned by the BSF.
 //
@@ -57,10 +61,78 @@ type PcfBindingRequest struct {
 	// Snssai is the S-NSSAI of the PDU session. Mandatory.
 	Snssai PcfBindingSnssai `json:"snssai"`
 	// PcfFqdn is the FQDN of this PCF. Conditional (pcfFqdn or pcfIpEndPoints).
-	// Ref: TS 29.521 §6.2.6
+	// Ref: TS 29.521 §5.6.2.2
 	PcfFqdn string `json:"pcfFqdn,omitempty"`
+	// PcfIpEndPoints carries the port (and address, when specific) of the PCF
+	// SBI. Conditional; sent under the rel19 profile only.
+	// Ref: TS 29.521 §5.6.2.2
+	PcfIpEndPoints []PcfBindingIpEndPoint `json:"pcfIpEndPoints,omitempty"`
 	// PcfId is the NF instance ID of this PCF. Optional.
 	PcfId string `json:"pcfId,omitempty"`
+	// RecoveryTime is the start time of this PCF instance (DateTime), used by
+	// the BSF to detect a restart; sent under the rel19 profile only.
+	// Ref: TS 29.521 §5.6.2.2, TS 23.527 §6.4.2 step 4
+	RecoveryTime string `json:"recoveryTime,omitempty"`
+}
+
+// causeExistingBindingInfoFound is assumed when a 403 register response carries
+// no cause. Ref: TS 29.521 §4.2.2.2
+const causeExistingBindingInfoFound = "EXISTING_BINDING_INFO_FOUND"
+
+// BindingRejectedError reports a 403 answer to Nbsf_Management_Register: the
+// BSF kept its existing binding and created none for this request.
+// Ref: TS 29.521 §4.2.2.2
+type BindingRejectedError struct {
+	// Cause is the ProblemDetails cause of the response.
+	Cause string
+}
+
+// Error implements error.
+func (e *BindingRejectedError) Error() string {
+	return "pcf: bsf register: 403 " + e.Cause
+}
+
+// PcfBindingIpEndPoint is the subset of the IpEndPoint type used in
+// PcfBinding.pcfIpEndPoints.
+// Ref: TS 29.510 §6.1.6.2.5
+//
+// oapi: TS29510_Nnrf_NFManagement.yaml#/components/schemas/IpEndPoint
+type PcfBindingIpEndPoint struct {
+	Ipv4Address string `json:"ipv4Address,omitempty"`
+	Ipv6Address string `json:"ipv6Address,omitempty"`
+	Port        int    `json:"port,omitempty"`
+}
+
+// pcfIPEndPoints builds pcfIpEndPoints from sbi.address and sbi.fqdn. It
+// returns at most one entry, since https entries must not carry different ports
+// (TS 29.510 §6.1.6.2.5 NOTE 5). It returns nil when the address has no
+// numeric port 1..65535, or when there is neither an FQDN nor a specified IP
+// literal to use the port with (NOTE 3). An unspecified address (0.0.0.0, ::)
+// is never advertised.
+func pcfIPEndPoints(address, fqdn string) []PcfBindingIpEndPoint {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return nil
+	}
+	ep := PcfBindingIpEndPoint{Port: int(port)}
+	// A host name does not parse; a zoned (link-local) address is of no use to a peer.
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		switch ip = ip.Unmap(); {
+		case ip.IsUnspecified():
+		case ip.Is4():
+			ep.Ipv4Address = ip.String()
+		default:
+			ep.Ipv6Address = ip.String()
+		}
+	}
+	if fqdn == "" && ep.Ipv4Address == "" && ep.Ipv6Address == "" {
+		return nil
+	}
+	return []PcfBindingIpEndPoint{ep}
 }
 
 // PcfBindingSnssai is the S-NSSAI (Slice/Service Type + optional Slice Differentiator)
@@ -91,11 +163,11 @@ type HTTPBSFClient struct {
 }
 
 // RegisterBinding implements BSFClient. Sends POST /nbsf-management/v1/pcfBindings.
-// Returns the bindingId on success. Fail-open: 403 EXISTING_BINDING_INFO_FOUND is
-// treated as a successful idempotent register; any network / parse error is returned
-// so the caller can log-and-continue.
+// Returns the bindingId on success. A 403 returns an empty bindingId and a
+// *BindingRejectedError; any network / parse error is returned too, so that the
+// caller can log-and-continue (fail-open).
 //
-// Ref: TS 29.521 §5.2.2.2
+// Ref: TS 29.521 §4.2.2.2
 func (c *HTTPBSFClient) RegisterBinding(ctx context.Context, binding *PcfBindingRequest) (string, error) {
 	body, err := json.Marshal(binding)
 	if err != nil {
@@ -135,23 +207,15 @@ func (c *HTTPBSFClient) RegisterBinding(ctx context.Context, binding *PcfBinding
 		return "", fmt.Errorf("pcf: bsf register: 201 but no bindingId in Location or body")
 
 	case http.StatusForbidden:
-		// 403 EXISTING_BINDING_INFO_FOUND — a stale binding from a prior unclean session
-		// release still exists. The BSF response body MAY contain the existing PcfBinding
-		// including its bindingId. Attempt a best-effort extract; if unavailable, return
-		// a sentinel empty string so the caller can log the duplicate and continue.
-		//
-		// Ref: TS 29.521 §5.2.2.2.4
-		var respBody struct {
-			BindingID string `json:"bindingId"`
-			Cause     string `json:"cause"`
+		// Only the cause is read; a bindingId in the body is ignored.
+		// Ref: TS 29.521 §4.2.2.2
+		var problem struct {
+			Cause string `json:"cause"`
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&respBody)
-		cause := respBody.Cause
-		if cause == "" {
-			cause = "EXISTING_BINDING_INFO_FOUND"
+		if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil || problem.Cause == "" {
+			problem.Cause = causeExistingBindingInfoFound
 		}
-		// Idempotent: not a hard error. Return the existing bindingId if available.
-		return respBody.BindingID, fmt.Errorf("pcf: bsf register: 403 %s (existing binding, reusing)", cause)
+		return "", &BindingRejectedError{Cause: problem.Cause}
 
 	default:
 		return "", fmt.Errorf("pcf: bsf register: unexpected status %d", resp.StatusCode)

@@ -460,3 +460,42 @@ func TestSecondaryAuthComplete_UnknownSmContext(t *testing.T) {
 		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// TestSecondaryAuth_PoolDNNAndSubQoSPropagateAndReleaseIntoDNNPool (SMF-015): the pending state carries the
+// configured pool name and the subscribed QoS, and an EAP-Failure releases the IP into the DNN's own pool.
+func TestSecondaryAuth_PoolDNNAndSubQoSPropagateAndReleaseIntoDNNPool(t *testing.T) {
+	s, _ := newSecondaryAuthTestServer(t, false)
+	udm := &fakeUDM{get1: udmAnswer{body: smData(secondaryAuthDNN)}}
+	ts := httptest.NewTLSServer(http.HandlerFunc(udm.handler))
+	t.Cleanup(ts.Close)
+	s.cfg.Peers.UDM = strings.TrimPrefix(ts.URL, "https://")
+	s.httpClient = ts.Client()
+
+	const psi, pti uint8 = 1, 4
+	w := createSMContext(t, s, "imsi-001010000000004", "SECURE-CORP", psi, pti)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var createResp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+	ref, _ := createResp["smContextRef"].(string)
+	pending := s.getPendingAuth(ref)
+	if pending == nil {
+		t.Fatal("expected pending secondary auth")
+	}
+	if pending.PoolDNN != secondaryAuthDNN {
+		t.Errorf("PoolDNN = %q, want the configured %q", pending.PoolDNN, secondaryAuthDNN)
+	}
+	if pending.SubQoS == nil || pending.SubQoS.FiveQI != 7 {
+		t.Errorf("SubQoS = %+v, want the subscribed 5QI 7", pending.SubQoS)
+	}
+	if allocatedIn(s, secondaryAuthDNN) != 1 || allocatedIn(s, "internet") != 0 {
+		t.Fatalf("allocated secure-corp=%d internet=%d, want 1/0", allocatedIn(s, secondaryAuthDNN), allocatedIn(s, "internet"))
+	}
+
+	sendAuthComplete(t, s, ref, psi, pti, eap.BuildIdentityResponse(1, "reject@secure-corp"))
+	if allocatedIn(s, secondaryAuthDNN) != 0 || allocatedIn(s, "internet") != 0 {
+		t.Errorf("after reject secure-corp=%d internet=%d, want 0/0 (released into the DNN pool)",
+			allocatedIn(s, secondaryAuthDNN), allocatedIn(s, "internet"))
+	}
+}

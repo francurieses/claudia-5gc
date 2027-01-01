@@ -763,6 +763,9 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	)
 	sc.Step(`^the SMF sends a SmPolicyControl_Delete request for that sm-policy association$`, c.smfSendsSmPolicyDelete)
 	sc.Step(`^the mock BSF receives a DELETE to "([^"]+)"$`, c.mockBSFReceivesDELETE)
+
+	// binding_replacement.feature
+	registerBindingReplacementSteps(sc, c)
 }
 
 func TestFeatures(t *testing.T) {
@@ -771,6 +774,7 @@ func TestFeatures(t *testing.T) {
 		Options: &godog.Options{
 			Format:   "pretty",
 			Paths:    []string{"./"},
+			Strict:   true,
 			TestingT: t,
 		},
 	}

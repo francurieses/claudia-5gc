@@ -380,8 +380,13 @@ func TestSubscriberProfileUpdateDryRunAndApply(t *testing.T) {
 	}
 	var put map[string]any
 	_ = json.Unmarshal([]byte(h.store.body("PUT /api/v1/subscribers/"+supi)), &put)
-	if put["ambr_dl"] != float64(200000) || put["ambr_ul"] != float64(50000) || put["k"] != testK || put["opc"] != testOPc {
-		t.Errorf("PUT body must be the whole merged record with keys carried: %v", put)
+	if put["ambr_dl"] != float64(200000) || put["ambr_ul"] != float64(50000) || put["amf"] != "8000" {
+		t.Errorf("PUT body must be the whole merged record: %v", put)
+	}
+	for _, f := range secretKeys {
+		if v, ok := put[f]; ok {
+			t.Errorf("PUT body must not hold %q (the portal keeps the stored value): %v", f, v)
+		}
 	}
 	if strings.Contains(raw, testK) || strings.Contains(raw, testOPc) {
 		t.Errorf("keys leaked: %s", raw)
@@ -719,13 +724,24 @@ func TestSubscriberUnknownTopLevelArgsRejected(t *testing.T) {
 	}
 }
 
-// TestSubscriberProfileUpdateScrubsSQN: sqn from the record is scrubbed from an upstream error.
-func TestSubscriberProfileUpdateScrubsSQN(t *testing.T) {
+// TestSubscriberProfileUpdatePortalWithoutKeys: the portal returns k_set / opc_set
+// instead of the keys; the update works on such a record.
+func TestSubscriberProfileUpdatePortalWithoutKeys(t *testing.T) {
 	const supi = "imsi-001010000000001"
-	h := newHarness(t, guard.ModeLab, supi)
-	h.store.subs[supi]["sqn"] = "0123456789ab"
-	h.store.force["PUT /api/v1/subscribers/"+supi] = http.StatusInternalServerError
-	got := portalFailure("t", 500, json.RawMessage(`{"error":"bad sqn 0123456789ab"}`), recordSecrets(h.store.subs[supi])...)
+	h := newHarness(t, guard.ModeOperator, supi)
+	delete(h.store.subs[supi], "k")
+	delete(h.store.subs[supi], "opc")
+	h.store.subs[supi]["k_set"], h.store.subs[supi]["opc_set"] = true, true
+	raw, _ := h.call(guard.RoleOperator, "subscriber_profile_update",
+		`{"supi":"`+supi+`","fields":{"ambr_dl":"200 Mbps"},"confirm":true}`)
+	if !strings.Contains(raw, `\"updated\": true`) || h.store.count("PUT /api/v1/subscribers/"+supi) != 1 {
+		t.Errorf("update refused: %s", raw)
+	}
+}
+
+// TestPortalFailureScrubsSecrets: a secret is scrubbed from an upstream error.
+func TestPortalFailureScrubsSecrets(t *testing.T) {
+	got := portalFailure("t", 500, json.RawMessage(`{"error":"bad sqn 0123456789ab for `+testK+`"}`), "0123456789ab", testK)
 	if strings.Contains(got.Error(), "0123456789ab") || strings.Contains(got.Error(), testK) {
 		t.Errorf("not scrubbed: %v", got)
 	}

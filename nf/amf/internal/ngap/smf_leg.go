@@ -135,6 +135,15 @@ type HandoverRequiredHook func(ctx context.Context, smContextRef string, hoRequi
 // Ref: TS 23.502 §4.9.1.3.3; TS 29.502 §5.2.2.3.4.
 type HandoverCompleteHook func(ctx context.Context, smContextRef string) SMFUpdateResult
 
+// HandoverCancelHook performs the handover cancel UpdateSMContext (hoState CANCELLED,
+// cause HO_FAILURE, no N2 SM information) for smContextRef. It must honour ctx
+// cancellation. Ref: TS 29.502 §5.2.2.3.4.4.
+type HandoverCancelHook func(ctx context.Context, smContextRef string) SMFUpdateResult
+
+// SetHandoverCancelHandler registers the SMF hook that cancels the prepared PDU sessions of
+// an aborted N2 handover. Ref: TS 23.502 §4.9.1.4.
+func (s *Server) SetHandoverCancelHandler(fn HandoverCancelHook) { s.onHandoverCancel = fn }
+
 // smfUpdateTimeout returns the per-PSI SMF wait bound (test override or the default).
 func (s *Server) smfUpdateTimeout() time.Duration {
 	if s.smfHOTimeout > 0 {

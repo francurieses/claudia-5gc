@@ -13,6 +13,7 @@ package store
 
 import (
 	"sync"
+	"time"
 
 	"github.com/francurieses/claudia-5gc/shared/sbi/features"
 )
@@ -136,20 +137,68 @@ func ipv4Key(ipv4Addr, ipDomain string) string {
 	return ipv4Addr + "|" + ipDomain
 }
 
-// Create stores a new PcfBinding. The bindingId must already be set on the binding.
-// Returns an error string (cause) if a binding already exists for the same
-// (ipv4Addr, ipDomain) or (ipv6Prefix) key — the caller maps this to 403
-// EXISTING_BINDING_INFO_FOUND (TS 29.521 §5.2.2.2.4).
+// Conflict says why a Register on an already bound address key was refused.
+type Conflict string
+
+// Refusal reasons, in the order of the decision table in
+// docs/procedures/binding-support.md ("PCF restart: replacing a stale binding").
+const (
+	// ConflictReplacementDisabled: the release profile does not allow replacement.
+	ConflictReplacementDisabled Conflict = "replacement_disabled"
+	// ConflictPcfIDMissing: the request carries no pcfId.
+	ConflictPcfIDMissing Conflict = "pcf_id_missing"
+	// ConflictPcfIDMismatch: the binding is owned by a different pcfId.
+	ConflictPcfIDMismatch Conflict = "pcf_id_mismatch"
+	// ConflictRecoveryTimeInvalid: the request recoveryTime is absent or not RFC 3339.
+	ConflictRecoveryTimeInvalid Conflict = "recovery_time_absent_or_invalid"
+	// ConflictRecoveryTimeNotNewer: the request recoveryTime is not after the stored one.
+	ConflictRecoveryTimeNotNewer Conflict = "recovery_time_not_newer"
+)
+
+// RegisterResult is the outcome of Register.
+type RegisterResult struct {
+	// Binding is a copy of the stored binding; nil when the request was refused.
+	Binding *PcfBinding
+	// ReplacedID is the bindingId of the stale record removed by this call, or "".
+	ReplacedID string
+	// Conflict is the refusal reason, or "" when the binding was stored.
+	Conflict Conflict
+	// ExistingPcfID is the pcfId of the record that caused the refusal.
+	ExistingPcfID string
+}
+
+// Create stores a new PcfBinding without ever replacing an existing one. The
+// bindingId must already be set. It returns false if a binding already exists
+// for the same (ipv4Addr, ipDomain) key; the caller maps this to 403
+// EXISTING_BINDING_INFO_FOUND (TS 29.521 §4.2.2.2, §5.7.3).
 //
 // The returned *PcfBinding is a copy safe to return to the HTTP layer.
 func (s *Store) Create(b *PcfBinding) (*PcfBinding, bool) {
+	res := s.Register(b, false)
+	return res.Binding, res.Conflict == ""
+}
+
+// Register stores b like Create. With replaceStale, a record bound to the same
+// (ipv4Addr, ipDomain) is replaced when b has the same non-empty pcfId and a
+// recoveryTime newer than the stored one, i.e. the PCF has restarted. The
+// check, the removal and the insert happen under one lock. Replacement on
+// Register is a design decision built on TS 23.527 §6.4.2; TS 29.521 does not
+// define it. Only the colliding record is removed.
+func (s *Store) Register(b *PcfBinding, replaceStale bool) RegisterResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var res RegisterResult
+
 	// Duplicate-key check: same (ipv4Addr, ipDomain) already bound.
 	if b.Ipv4Addr != "" {
-		if existing, ok := s.ipv4Index[ipv4Key(b.Ipv4Addr, b.IpDomain)]; ok && existing != "" {
-			return nil, false // duplicate
+		if id, ok := s.ipv4Index[ipv4Key(b.Ipv4Addr, b.IpDomain)]; ok && id != "" {
+			old := s.bindings[id]
+			if reason := replaceRefusal(old, b, replaceStale); reason != "" {
+				return RegisterResult{Conflict: reason, ExistingPcfID: old.PcfId}
+			}
+			s.removeLocked(id)
+			res.ReplacedID = id
 		}
 	}
 
@@ -166,7 +215,37 @@ func (s *Store) Create(b *PcfBinding) (*PcfBinding, bool) {
 	}
 
 	result := clone
-	return &result, true
+	res.Binding = &result
+	return res
+}
+
+// replaceRefusal returns why req may not replace old, or "" if it may.
+// recoveryTime values are compared as instants; an absent or malformed stored
+// value counts as older. Ref: TS 23.527 §6.4.2 step 5.
+func replaceRefusal(old, req *PcfBinding, replaceStale bool) Conflict {
+	switch {
+	case !replaceStale:
+		return ConflictReplacementDisabled
+	case req.PcfId == "":
+		return ConflictPcfIDMissing
+	case req.PcfId != old.PcfId:
+		return ConflictPcfIDMismatch
+	}
+	reqTime, ok := ParseRecoveryTime(req.RecoveryTime)
+	if !ok {
+		return ConflictRecoveryTimeInvalid
+	}
+	if oldTime, ok := ParseRecoveryTime(old.RecoveryTime); ok && !reqTime.After(oldTime) {
+		return ConflictRecoveryTimeNotNewer
+	}
+	return ""
+}
+
+// ParseRecoveryTime parses a recoveryTime (DateTime, RFC 3339; TS 29.571
+// §5.2.2). It returns false for an absent or malformed value.
+func ParseRecoveryTime(v string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, v)
+	return t, err == nil
 }
 
 // Delete removes the binding for the given bindingId.
@@ -175,6 +254,11 @@ func (s *Store) Delete(bindingID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.removeLocked(bindingID)
+}
+
+// removeLocked removes a binding and its index entries; s.mu must be held.
+func (s *Store) removeLocked(bindingID string) bool {
 	b, ok := s.bindings[bindingID]
 	if !ok {
 		return false

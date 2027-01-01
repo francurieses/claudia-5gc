@@ -2,7 +2,8 @@
 
 // godog step definitions for PFCP node-level recovery at the SMF (SMF-004):
 // SMF-initiated Association Setup, Heartbeat supervision, UPF restart / failure
-// detection and release of the affected PDU sessions.
+// detection and release of the affected PDU sessions, plus the long-outage rules
+// L1-L5 (SMF-014): held releases, 5GSM cause #39 and the CreateSMContext gate.
 // Refs: TS 29.244 §6.2.2, §6.2.6.2, §6.4, §7.4.2, §7.4.4, §8.2.65;
 // TS 23.007 §19A; TS 23.527 §4.2, §4.3; TS 23.502 §4.3.4.2.
 //
@@ -18,6 +19,8 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -43,6 +46,12 @@ const (
 	// recT1 / recN1 are the shrunk PFCP reliable-delivery timers (TS 29.244 §6.4).
 	recT1 = 100 * time.Millisecond
 	recN1 = 1
+	// recQuiet is the observation window of the "nothing is sent" assertions: it
+	// spans several heartbeat intervals, T1 periods and association retries.
+	recQuiet = 600 * time.Millisecond
+	// recGateShort / recGateLong are the association gate timeouts (rule L4).
+	recGateShort = 500 * time.Millisecond
+	recGateLong  = 8 * time.Second
 )
 
 // recNamedTS resolves the Recovery Time Stamp names used in the feature file.
@@ -153,6 +162,12 @@ func (f *recUPF) loop() {
 				reply = pfcpmsg.NewHeartbeatResponse(m.Sequence(), pfcpie.NewRecoveryTimeStamp(f.hbRTS))
 				rec.answerRTS = f.hbRTS
 			}
+		case *pfcpmsg.SessionEstablishmentRequest:
+			if f.down {
+				break
+			}
+			reply = pfcpmsg.NewSessionEstablishmentResponse(0, 0, m.SEID(), m.Sequence(), 0,
+				pfcpie.NewNodeID("", "", "upf"), pfcpie.NewCause(pfcpie.CauseRequestAccepted))
 		case *pfcpmsg.SessionDeletionRequest:
 			reply = pfcpmsg.NewSessionDeletionResponse(0, 0, m.SEID(), m.Sequence(), 0,
 				pfcpie.NewCause(pfcpie.CauseRequestAccepted))
@@ -205,7 +220,7 @@ func (f *recUPF) answeredHB() int {
 
 // ---- fake AMF management API ----------------------------------------------
 
-type recAMFCall struct{ method, path, corrID string }
+type recAMFCall struct{ method, path, corrID, query string }
 
 type recAMF struct {
 	srv    *httptest.Server
@@ -218,7 +233,7 @@ func newRecAMF(status int) *recAMF {
 	a := &recAMF{status: status}
 	a.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
-		a.calls = append(a.calls, recAMFCall{r.Method, r.URL.Path, r.Header.Get("X-Correlation-Id")})
+		a.calls = append(a.calls, recAMFCall{r.Method, r.URL.Path, r.Header.Get("X-Correlation-Id"), r.URL.RawQuery})
 		st := a.status
 		a.mu.Unlock()
 		w.WriteHeader(st)
@@ -276,6 +291,19 @@ type recWorld struct {
 
 	// marks taken at the time of the "When" step
 	assocMark int
+	// downIdx is the UPF message log length when the UPF went silent.
+	downIdx int
+	// causeLogMark counts, per cause, the recovery logs already emitted before
+	// the latest UPF outage, so a later step only accepts a NEW detection.
+	causeLogMark map[string]int
+
+	// CreateSMContext in flight (rule L4)
+	gateTimeout time.Duration
+	createSUPI  string
+	createPSI   int
+	createDone  chan struct{}
+	createRec   *httptest.ResponseRecorder
+	createTook  time.Duration
 
 	// receiver (inbound Heartbeat Request scenarios)
 	receiver  *net.UDPAddr
@@ -458,6 +486,23 @@ func (w *recWorld) holdsNSessions(n int) error {
 	return nil
 }
 
+func (w *recWorld) holdsNSessionsBefore(n int, name string) error {
+	at, err := recEstablishedAt("before", name)
+	if err != nil {
+		return err
+	}
+	for i := 1; i <= n; i++ {
+		if err := w.seedSession(fmt.Sprintf("imsi-00101000000000%d", i), 1, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *recWorld) holdsSession(supi string, psi int) error {
+	return w.seedSession(supi, psi, rtsT0.Add(-time.Minute))
+}
+
 func (w *recWorld) holdsTwoNamedSessions(supiA string, psiA int, supiB string, psiB int, name string) error {
 	at, err := recEstablishedAt("before", name)
 	if err != nil {
@@ -575,8 +620,64 @@ func (w *recWorld) upfStartsAnsweringAgain() error {
 // long enough to be observed deterministically.
 func (w *recWorld) upfStopsAnsweringHeartbeats() error {
 	w.assocMark = len(w.upf.msgs(pfcpmsg.MsgTypeAssociationSetupRequest))
+	w.causeLogMark = map[string]int{causePeerNotResponding: w.recoveryLogs(causePeerNotResponding)}
+	w.downIdx = len(w.upf.all())
 	w.upf.set(func() { w.upf.down = true })
 	return nil
+}
+
+// recoveryLogs counts the PfcpNodeLevelRecovery log lines with the given cause.
+func (w *recWorld) recoveryLogs(cause string) int {
+	n := 0
+	for _, e := range w.logs.entries() {
+		if e["procedure"] == procRecovery && e["cause"] == cause {
+			n++
+		}
+	}
+	return n
+}
+
+// upfStoppedAndDetected silences the UPF and waits until the SMF has detected
+// the failure and holds every seeded session (rule L2).
+func (w *recWorld) upfStoppedAndDetected(cause string) error {
+	if err := w.upfStopsAnsweringHeartbeats(); err != nil {
+		return err
+	}
+	if err := recPoll("detection of "+cause, func() bool {
+		return w.recoveryLogs(cause) > w.causeLogMark[cause] && w.s.PFCPAssociation().State != assocAssociated
+	}); err != nil {
+		return err
+	}
+	if len(w.sessions) == 0 {
+		return nil
+	}
+	return w.allSessionsInState(sessionStateReleasing)
+}
+
+// upfStopsThenReturns is the PEER_NOT_RESPONDING outage of the scenario outline:
+// no release request may leave the SMF before the UPF is back (rule L2).
+func (w *recWorld) upfStopsThenReturns() error {
+	if err := w.upfStoppedAndDetected(causePeerNotResponding); err != nil {
+		return err
+	}
+	if err := w.amfReceivesNReleases(0); err != nil {
+		return fmt.Errorf("during the outage: %w", err)
+	}
+	return w.upfStartsAnsweringAgain()
+}
+
+func (w *recWorld) allSessionsInState(want string) error {
+	if len(w.sessions) == 0 {
+		return fmt.Errorf("no sessions were seeded")
+	}
+	return recPoll("all sessions in state "+want, func() bool {
+		for _, rs := range w.sessions {
+			if st, ok := w.sessionByRef(rs.ref); !ok || st != want {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // upfAnswersNextHBNewer implements both "restarts and answers the next ..." and
@@ -817,6 +918,9 @@ func (w *recWorld) logsProcCauseOldNew(proc, cause, oldName, newName string) err
 
 func (w *recWorld) logsProcCause(proc, cause string) error {
 	return recPoll(fmt.Sprintf("log procedure=%s cause=%s", proc, cause), func() bool {
+		if proc == procRecovery {
+			return w.recoveryLogs(cause) > w.causeLogMark[cause]
+		}
 		return w.logs.has(map[string]any{"procedure": proc, "cause": cause})
 	})
 }
@@ -997,11 +1101,35 @@ func (w *recWorld) retriesAssocWithBackoff() error {
 	})
 }
 
-func (w *recWorld) noPFCPSessionDeletion() error {
-	if n := len(w.upf.msgs(pfcpmsg.MsgTypeSessionDeletionRequest)); n != 0 {
-		return fmt.Errorf("%d PFCP Session Deletion Requests sent to the UPF, want 0", n)
+// recStays fails as soon as check fails at any point of the recQuiet window.
+func recStays(check func() error) error {
+	deadline := time.Now().Add(recQuiet)
+	for {
+		if err := check(); err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return nil
+}
+
+func (w *recWorld) noPFCPMessage(typ uint8, what string) error {
+	return recStays(func() error {
+		if n := len(w.upf.msgs(typ)); n != 0 {
+			return fmt.Errorf("%d PFCP %s sent to the UPF, want 0", n, what)
+		}
+		return nil
+	})
+}
+
+func (w *recWorld) noPFCPSessionDeletion() error {
+	return w.noPFCPMessage(pfcpmsg.MsgTypeSessionDeletionRequest, "Session Deletion Requests")
+}
+
+func (w *recWorld) noPFCPSessionModification() error {
+	return w.noPFCPMessage(pfcpmsg.MsgTypeSessionModificationRequest, "Session Modification Requests")
 }
 
 // ---- AMF expectations -----------------------------------------------------
@@ -1028,18 +1156,39 @@ func (w *recWorld) amfExactlyOneDelete(supi string, psi int) error {
 }
 
 func (w *recWorld) amfReceivesNReleases(n int) error {
-	w.settleReleases()
-	if got := w.amf.count(""); got != n {
-		return fmt.Errorf("AMF received %d release requests, want %d (calls: %+v)", got, n, w.amf.snapshot())
+	if n > 0 {
+		if err := recPoll(fmt.Sprintf("%d AMF release requests", n), func() bool { return w.amf.count("") >= n }); err != nil {
+			return err
+		}
 	}
-	return nil
+	return recStays(func() error {
+		if got := w.amf.count(""); got != n {
+			return fmt.Errorf("AMF received %d release requests, want %d (calls: %+v)", got, n, w.amf.snapshot())
+		}
+		return nil
+	})
 }
 
 func (w *recWorld) amfNoReleaseFor(supi string) error {
-	w.settleReleases()
-	for _, c := range w.amf.snapshot() {
-		if strings.Contains(c.path, supi) {
-			return fmt.Errorf("unexpected release request for %s: %+v", supi, c)
+	return recStays(func() error {
+		for _, c := range w.amf.snapshot() {
+			if strings.Contains(c.path, supi) {
+				return fmt.Errorf("unexpected release request for %s: %+v", supi, c)
+			}
+		}
+		return nil
+	})
+}
+
+// eachReleaseAsksCause checks the ?cause= of every release request (rule L1).
+func (w *recWorld) eachReleaseAsksCause(cause int) error {
+	calls := w.amf.snapshot()
+	if len(calls) == 0 {
+		return fmt.Errorf("no release requests received")
+	}
+	for _, c := range calls {
+		if want := fmt.Sprintf("cause=%d", cause); c.query != want {
+			return fmt.Errorf("release %s %s query = %q, want %q", c.method, c.path, c.query, want)
 		}
 	}
 	return nil
@@ -1059,13 +1208,27 @@ func (w *recWorld) amfSameCorrelationID() error {
 }
 
 func (w *recWorld) amfOneReleasePerSession() error {
-	w.settleReleases()
-	for _, rs := range w.sessions {
-		if n := w.amf.count(amfPath(rs.supi, int(rs.psi))); n != 1 {
-			return fmt.Errorf("session %s received %d release requests, want 1", rs.supi, n)
-		}
+	if len(w.sessions) == 0 {
+		return fmt.Errorf("no sessions were seeded")
 	}
-	return nil
+	if err := recPoll("a release request for every session", func() bool {
+		for _, rs := range w.sessions {
+			if w.amf.count(amfPath(rs.supi, int(rs.psi))) == 0 {
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	return recStays(func() error {
+		for _, rs := range w.sessions {
+			if n := w.amf.count(amfPath(rs.supi, int(rs.psi))); n != 1 {
+				return fmt.Errorf("session %s received %d release requests, want 1", rs.supi, n)
+			}
+		}
+		return nil
+	})
 }
 
 func (w *recWorld) amfExactlyOneReleaseForEachOfN(n int) error {
@@ -1211,6 +1374,221 @@ func (w *recWorld) smfReturnsHBResponse(seq int, name string) error {
 	return nil
 }
 
+// ---- Nsmf_PDUSession (rules L3-L5) -----------------------------------------
+
+// releaseSMContext drives the SMF release operation as the AMF does
+// (DELETE .../sm-contexts/{ref} in this implementation).
+func (w *recWorld) releaseSMContext(rs recSession) error {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(w.ctx, http.MethodDelete,
+		"/nsmf-pdusession/v1/sm-contexts/"+rs.ref, nil)
+	w.s.httpSrv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		return fmt.Errorf("ReleaseSMContext %s: status %d, want 204", rs.supi, rec.Code)
+	}
+	return nil
+}
+
+func (w *recWorld) amfReleasesEachOfN(n int) error {
+	if len(w.sessions) != n {
+		return fmt.Errorf("seeded %d sessions, step expects %d", len(w.sessions), n)
+	}
+	for _, rs := range w.sessions {
+		if err := w.releaseSMContext(rs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *recWorld) amfReleasesOne(supi string, psi int) error {
+	for _, rs := range w.sessions {
+		if rs.supi == supi && int(rs.psi) == psi {
+			return w.releaseSMContext(rs)
+		}
+	}
+	return fmt.Errorf("no seeded session %s/%d", supi, psi)
+}
+
+func (w *recWorld) noSMContextForReleased() error {
+	if len(w.sessions) == 0 {
+		return fmt.Errorf("no sessions were seeded")
+	}
+	for _, rs := range w.sessions {
+		if st, ok := w.sessionByRef(rs.ref); ok {
+			return fmt.Errorf("SM context of %s still present (state %s)", rs.supi, st)
+		}
+	}
+	return nil
+}
+
+func (w *recWorld) noSMContextFor(supi string) error {
+	w.s.sessionMu.Lock()
+	defer w.s.sessionMu.Unlock()
+	for ref, sess := range w.s.sessions {
+		if sess.SUPI == supi {
+			return fmt.Errorf("SM context %s of %s present (state %s)", ref, supi, sess.State)
+		}
+	}
+	return nil
+}
+
+func (w *recWorld) gateTimeoutShort() error { return w.setGateTimeout(recGateShort) }
+
+func (w *recWorld) gateTimeoutLong() error { return w.setGateTimeout(recGateLong) }
+
+func (w *recWorld) setGateTimeout(d time.Duration) error {
+	w.gateTimeout = d
+	WithAssocGateTimeout(d)(w.s)
+	return nil
+}
+
+// amfPostsCreate sends CreateSMContext on its own goroutine (the gate blocks it).
+func (w *recWorld) amfPostsCreate(supi string, psi int) error {
+	// PDU SESSION ESTABLISHMENT REQUEST, PTI 1, PDU session type IPv4 (TS 24.501 §8.3.1).
+	n1 := []byte{0x2E, byte(psi), 0x01, 0xC1, 0xFF, 0xFF, 0x91}
+	body, err := json.Marshal(map[string]any{
+		"supi": supi, "pduSessionId": psi, "dnn": "internet",
+		"snssai":  map[string]any{"sst": 1},
+		"n1SmMsg": base64.StdEncoding.EncodeToString(n1),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal CreateSMContext: %w", err)
+	}
+	req := httptest.NewRequestWithContext(w.ctx, http.MethodPost,
+		"/nsmf-pdusession/v1/sm-contexts", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	w.createSUPI, w.createPSI = supi, psi
+	rec, done := httptest.NewRecorder(), make(chan struct{})
+	w.createRec, w.createDone = rec, done
+	start := time.Now()
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		w.s.httpSrv.Handler.ServeHTTP(rec, req)
+		w.createTook = time.Since(start) // read only after done is closed
+		close(done)
+	}()
+	return nil
+}
+
+func (w *recWorld) awaitCreate() error {
+	if w.createDone == nil {
+		return fmt.Errorf("no CreateSMContext was sent")
+	}
+	select {
+	case <-w.createDone:
+		return nil
+	case <-time.After(recStepDeadline):
+		return fmt.Errorf("CreateSMContext not answered within %s", recStepDeadline)
+	}
+}
+
+func (w *recWorld) createHeldUntilGateTimeout() error {
+	if err := w.awaitCreate(); err != nil {
+		return err
+	}
+	if w.createTook < w.gateTimeout {
+		return fmt.Errorf("answered after %s, want the request held for %s", w.createTook, w.gateTimeout)
+	}
+	return nil
+}
+
+func (w *recWorld) createAnsweredError(status int, cause string) error {
+	if err := w.awaitCreate(); err != nil {
+		return err
+	}
+	var out struct {
+		Error struct {
+			Status int    `json:"status"`
+			Cause  string `json:"cause"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.createRec.Body.Bytes(), &out); err != nil {
+		return fmt.Errorf("decode SmContextCreateError: %w", err)
+	}
+	if w.createRec.Code != status || out.Error.Status != status || out.Error.Cause != cause {
+		return fmt.Errorf("status=%d error=%+v, want status %d cause %s", w.createRec.Code, out.Error, status, cause)
+	}
+	return nil
+}
+
+func (w *recWorld) createRejectCarries5GSMCause(cause int) error {
+	if err := w.awaitCreate(); err != nil {
+		return err
+	}
+	var out struct {
+		N1 string `json:"n1SmMsg"`
+	}
+	if err := json.Unmarshal(w.createRec.Body.Bytes(), &out); err != nil {
+		return fmt.Errorf("decode SmContextCreateError: %w", err)
+	}
+	n1, err := base64.StdEncoding.DecodeString(out.N1)
+	if err != nil {
+		return fmt.Errorf("decode n1SmMsg: %w", err)
+	}
+	// EPD, PDU session ID, PTI, message type 0xC3, 5GSM cause (TS 24.501 §8.3.3).
+	if len(n1) < 5 || n1[0] != 0x2E || int(n1[1]) != w.createPSI || n1[2] != 0x01 || n1[3] != 0xC3 || int(n1[4]) != cause {
+		return fmt.Errorf("n1SmMsg = %x, want PDU SESSION ESTABLISHMENT REJECT for PSI %d PTI 1 with 5GSM cause %d",
+			n1, w.createPSI, cause)
+	}
+	return nil
+}
+
+func (w *recWorld) noPFCPEstablishment() error {
+	return w.noPFCPMessage(pfcpmsg.MsgTypeSessionEstablishmentRequest, "Session Establishment Requests")
+}
+
+func (w *recWorld) noPFCPEstablishmentWhileNotAssociated() error {
+	if err := w.noPFCPEstablishment(); err != nil {
+		return err
+	}
+	if st := w.s.PFCPAssociation().State; st == assocAssociated {
+		return fmt.Errorf("SMF is associated, expected an outage")
+	}
+	select {
+	case <-w.createDone:
+		return fmt.Errorf("CreateSMContext answered while not associated: status %d", w.createRec.Code)
+	default:
+		return nil
+	}
+}
+
+func (w *recWorld) createAccepted(status int) error {
+	if err := w.awaitCreate(); err != nil {
+		return err
+	}
+	if w.createRec.Code != status {
+		return fmt.Errorf("status = %d body %s, want %d", w.createRec.Code, w.createRec.Body.String(), status)
+	}
+	var out struct {
+		Ref string `json:"smContextRef"`
+	}
+	if err := json.Unmarshal(w.createRec.Body.Bytes(), &out); err != nil || out.Ref == "" {
+		return fmt.Errorf("no smContextRef in response: %v", err)
+	}
+	w.sessions = append(w.sessions, recSession{ref: out.Ref, supi: w.createSUPI, psi: uint8(w.createPSI)})
+	return nil
+}
+
+func (w *recWorld) establishmentAfterAssocResponse() error {
+	if err := recPoll("a PFCP Session Establishment Request", func() bool {
+		return len(w.upf.msgs(pfcpmsg.MsgTypeSessionEstablishmentRequest)) > 0
+	}); err != nil {
+		return err
+	}
+	assoc := false
+	for i, m := range w.upf.all() {
+		switch {
+		case m.typ == pfcpmsg.MsgTypeAssociationSetupRequest && i >= w.downIdx && m.answered:
+			assoc = true
+		case m.typ == pfcpmsg.MsgTypeSessionEstablishmentRequest && !assoc:
+			return fmt.Errorf("Session Establishment Request (#%d) precedes the new Association Setup Response", i)
+		}
+	}
+	return nil
+}
+
 // ---- wiring ---------------------------------------------------------------
 
 // InitializePfcpNodeLevelRecoveryScenario wires every step of
@@ -1253,6 +1631,30 @@ func InitializePfcpNodeLevelRecoveryScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the SMF holds an active PDU session "([^"]*)" PSI (\d+)( with an allocated UE IP)? established on the UPF(?: before Recovery Time Stamp "([^"]*)")?$`, w.holdsActiveSession)
 	ctx.Step(`^both PDU sessions remain in state "ACTIVE"$`, w.allSessionsActive)
 	ctx.Step(`^the PDU session of "([^"]*)" remains in state "([^"]*)"$`, w.sessionRemainsActive)
+
+	ctx.Step(`^the SMF holds (\d+) active PDU sessions established on the UPF before Recovery Time Stamp "([^"]*)"$`, w.holdsNSessionsBefore)
+	ctx.Step(`^the SMF holds a PDU session "([^"]*)" PSI (\d+) established on the UPF$`, w.holdsSession)
+	ctx.Step(`^both PDU sessions are in state "([^"]*)"$`, w.allSessionsInState)
+
+	// Long outage (rules L1-L5)
+	ctx.Step(`^the fake UPF stops answering PFCP Heartbeat Requests and later starts answering again$`, w.upfStopsThenReturns)
+	ctx.Step(`^the fake UPF has stopped answering and the SMF has detected cause "([^"]*)"$`, w.upfStoppedAndDetected)
+	ctx.Step(`^each release request asks for 5GSM cause (\d+)$`, w.eachReleaseAsksCause)
+	ctx.Step(`^the AMF POSTs ReleaseSMContext for each of the (\d+) PDU sessions$`, w.amfReleasesEachOfN)
+	ctx.Step(`^the AMF POSTs ReleaseSMContext for "([^"]*)" PSI (\d+)$`, w.amfReleasesOne)
+	ctx.Step(`^no PFCP Session Modification Request is sent to the UPF for the released sessions$`, w.noPFCPSessionModification)
+	ctx.Step(`^no SM context is left on the SMF for the released sessions$`, w.noSMContextForReleased)
+	ctx.Step(`^no SM context is left on the SMF for "([^"]*)"$`, w.noSMContextFor)
+	ctx.Step(`^the SMF association gate timeout is short$`, w.gateTimeoutShort)
+	ctx.Step(`^the SMF association gate timeout exceeds the time the fake UPF needs to return$`, w.gateTimeoutLong)
+	ctx.Step(`^the AMF POSTs CreateSMContext for "([^"]*)" PSI (\d+)$`, w.amfPostsCreate)
+	ctx.Step(`^the SMF holds the CreateSMContext request until the association gate timeout expires$`, w.createHeldUntilGateTimeout)
+	ctx.Step(`^the SMF answers with SmContextCreateError status (\d+) cause "([^"]*)"$`, w.createAnsweredError)
+	ctx.Step(`^the response n1SmMsg is a PDU SESSION ESTABLISHMENT REJECT with 5GSM cause (\d+)$`, w.createRejectCarries5GSMCause)
+	ctx.Step(`^no PFCP Session Establishment Request is sent to the UPF$`, w.noPFCPEstablishment)
+	ctx.Step(`^no PFCP Session Establishment Request is sent to the UPF while the SMF is not associated$`, w.noPFCPEstablishmentWhileNotAssociated)
+	ctx.Step(`^the CreateSMContext request is accepted with (\d+)$`, w.createAccepted)
+	ctx.Step(`^the fake UPF receives a PFCP Session Establishment Request after the PFCP Association Setup Response$`, w.establishmentAfterAssocResponse)
 
 	// Fake UPF scripting
 	ctx.Step(`^the fake UPF drops the first (\d+) PFCP Association Setup Requests without answering$`, w.upfDropsFirstAssoc)
@@ -1318,6 +1720,7 @@ func TestPfcpNodeLevelRecoveryFeatures(t *testing.T) {
 		ScenarioInitializer: InitializePfcpNodeLevelRecoveryScenario,
 		Options: &godog.Options{
 			Format:   "pretty",
+			Strict:   true, // undefined or pending steps fail the suite
 			Paths:    []string{"../../tests/features/pfcp_node_level_recovery.feature"},
 			TestingT: t,
 		},

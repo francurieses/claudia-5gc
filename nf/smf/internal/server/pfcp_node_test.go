@@ -559,6 +559,21 @@ func TestPFCPNode_HeartbeatLossReleasesAllSessions(t *testing.T) {
 
 	e.upf.set(func() { e.upf.hbMode = "drop"; e.upf.dropAssoc = 1 << 20 })
 
+	// Held while the UPF is away: RELEASING, no AMF call yet (L2).
+	eventually(t, 5*time.Second, "sessions held", func() bool {
+		st, _, _ := e.sessionState("ref-1")
+		return st == sessionStateReleasing
+	})
+	eventually(t, 5*time.Second, "association retry", func() bool {
+		return e.s.PFCPAssociation().State == assocSetupPending
+	})
+	if n := e.amf.count(""); n != 0 {
+		t.Errorf("%d AMF release calls before re-association", n)
+	}
+	// Heartbeat retransmissions reuse the sequence number.
+	hbs := e.upf.msgs(pfcpmsg.MsgTypeHeartbeatRequest)
+	e.upf.set(func() { e.upf.hbMode = "ok"; e.upf.dropAssoc = 0 })
+	e.waitState(t, assocAssociated)
 	eventually(t, 5*time.Second, "release of both sessions", func() bool { return e.amf.count("") >= 2 })
 	e.s.WaitPFCPRelease()
 
@@ -568,14 +583,12 @@ func TestPFCPNode_HeartbeatLossReleasesAllSessions(t *testing.T) {
 	if e.amf.count(pathSupi1) != 1 || e.amf.count(pathSupi2) != 1 {
 		t.Errorf("AMF calls: %+v", e.amf.snapshot())
 	}
-	if _, stale, _ := e.sessionState("ref-1"); stale {
-		t.Error("heartbeat-loss path must not set N4Stale (best-effort PFCP deletion kept)")
+	if _, stale, _ := e.sessionState("ref-1"); !stale {
+		t.Error("held session must be N4Stale after re-association (L3)")
 	}
 	if d := testutil.ToFloat64(metrics.ProcedureTotal.WithLabelValues("SMF", "PfcpHeartbeat", "FAILURE")) - failBefore; d < 1 {
 		t.Errorf("heartbeat FAILURE metric delta = %v", d)
 	}
-	// Heartbeat retransmissions reuse the sequence number.
-	hbs := e.upf.msgs(pfcpmsg.MsgTypeHeartbeatRequest)
 	same := false
 	for i := 1; i < len(hbs); i++ {
 		if hbs[i].seq == hbs[i-1].seq {
@@ -585,12 +598,6 @@ func TestPFCPNode_HeartbeatLossReleasesAllSessions(t *testing.T) {
 	if !same {
 		t.Error("no heartbeat retransmission with the same sequence number")
 	}
-	// Leaves ASSOCIATED while the UPF is silent, returns once it answers again.
-	if st := e.s.PFCPAssociation().State; st == assocAssociated {
-		t.Errorf("state still ASSOCIATED")
-	}
-	e.upf.set(func() { e.upf.hbMode = "ok"; e.upf.dropAssoc = 0 })
-	e.waitState(t, assocAssociated)
 }
 
 func TestPFCPNode_SecondDetectionDoesNotReleaseAgain(t *testing.T) {

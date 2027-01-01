@@ -143,8 +143,8 @@ func (s *smrSender) ActivateSMContext(ctx context.Context, ref string) ([]byte, 
 	return b, nil
 }
 
-// DeleteSMContext mirrors cmd/amf HTTPSMFClient.DeleteSMContext.
-func (s *smrSender) DeleteSMContext(ctx context.Context, ref string) error {
+// ReleaseSMContext mirrors the rel17 DELETE of cmd/amf HTTPSMFClient.ReleaseSMContext.
+func (s *smrSender) ReleaseSMContext(ctx context.Context, ref string, _ nasmsg.SMContextReleaseData) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete,
 		s.w.smfURL+"/nsmf-pdusession/v1/sm-contexts/"+ref, nil)
 	resp, err := http.DefaultClient.Do(req)

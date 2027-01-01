@@ -49,6 +49,9 @@ const (
 	hoLongTimeout = 20 * time.Second
 	// hoWait bounds every "eventually" assertion.
 	hoWait = 5 * time.Second
+	// hoAckRAN is the RAN UE NGAP ID the target allocates in the HANDOVER REQUEST
+	// ACKNOWLEDGE; its HANDOVER NOTIFY must carry the same one (AMF-013 rule L9).
+	hoAckRAN = 7
 
 	kindPathSwitch = "PATH_SWITCH_REQ"
 	kindSetupFail  = "PATH_SWITCH_SETUP_FAIL"
@@ -289,6 +292,7 @@ func (f *hoFake) lastAnswer() time.Time {
 type hoWorld struct {
 	active bool
 	n2     bool // scenario is an N2 handover scenario
+	abort  bool // scenario of n2_handover_abort.feature (AMF-013)
 
 	fake       *hoFake
 	elapsed    time.Duration
@@ -415,7 +419,7 @@ func (w *hoWorld) handleBoth() error {
 		return fmt.Errorf("no HANDOVER REQUEST written to the target gNB")
 	}
 	ack := &amfngap.HandoverRequestAckMsg{
-		AMFUENGAPId: x.amfID, RANUENGAPId: 8, TargetToSourceTransparentContainer: []byte{7},
+		AMFUENGAPId: x.amfID, RANUENGAPId: hoAckRAN, TargetToSourceTransparentContainer: []byte{7},
 		AdmittedSessions: w.admitted, FailedSessions: w.failedAck,
 	}
 	start := time.Now()
@@ -682,7 +686,8 @@ func hoE2EPending() error { return xnE2EPending() }
 func initHandoverSMFLegSteps(sc *godog.ScenarioContext) {
 	w := &hoW
 	sc.Before(func(ctx context.Context, s *godog.Scenario) (context.Context, error) {
-		*w = hoWorld{active: strings.HasSuffix(s.Uri, "handover_smf_leg.feature")}
+		abort := strings.HasSuffix(s.Uri, abortFeature) || strings.HasSuffix(s.Uri, reattachFeature)
+		*w = hoWorld{abort: abort, active: abort || strings.HasSuffix(s.Uri, "handover_smf_leg.feature")}
 		if w.active {
 			w.baseline = hoSnapshotMetrics()
 		}
@@ -1077,7 +1082,8 @@ func initHandoverSMFLegSteps(sc *godog.ScenarioContext) {
 			return fmt.Errorf("release-type hooks fired: %v", w.fake.hooks)
 		}
 		for _, c := range w.fake.calls {
-			if c.kind != kindPathSwitch && c.kind != kindSetupFail && c.kind != kindHOAck && c.kind != kindDeact {
+			if c.kind != kindPathSwitch && c.kind != kindSetupFail && c.kind != kindHOAck && c.kind != kindDeact &&
+				c.kind != kindPreparing && c.kind != kindResAlloc && c.kind != kindCancel {
 				return fmt.Errorf("unexpected SMF call kind %q", c.kind)
 			}
 		}

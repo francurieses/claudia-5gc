@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -101,8 +102,12 @@ type pendingSecondaryAuth struct {
 	PDUSessionID uint8
 	PTI          uint8
 	Slice        SliceID
-	State        secondaryAuthState
-	CreatedAt    time.Time
+	// PoolDNN is the configured DNN name matched at CreateSMContext (pool / IPv6 pool key);
+	// SubQoS the subscribed default QoS from the DNN authorization (nil = operator default).
+	PoolDNN   string
+	SubQoS    *subscribedQoS
+	State     secondaryAuthState
+	CreatedAt time.Time
 
 	GrantedType uint8
 	IPv4        net.IP
@@ -126,6 +131,9 @@ type pendingSecondaryAuth struct {
 	// Features is the Nsmf_PDUSession feature set negotiated at
 	// CreateSMContext, carried to the Session created on authorization.
 	Features features.Set
+
+	// SMContextStatusURI is the AMF callback of CreateSMContext, "" if absent.
+	SMContextStatusURI string
 }
 
 // DNAAAClient is the SMF's seam onto the Data Network AAA server reached over
@@ -193,13 +201,60 @@ func (s *Server) getPendingAuth(smContextRef string) *pendingSecondaryAuth {
 	return s.pendingAuth[smContextRef]
 }
 
-func (s *Server) deletePendingAuth(smContextRef string) {
+// deletePendingAuth removes the pending entry and reports whether this call did the removal, so that
+// only one of two concurrent AUTHENTICATION COMPLETE messages finishes the procedure.
+func (s *Server) deletePendingAuth(smContextRef string) bool {
 	s.pendingAuthMu.Lock()
 	defer s.pendingAuthMu.Unlock()
-	if _, ok := s.pendingAuth[smContextRef]; ok {
-		delete(s.pendingAuth, smContextRef)
-		metrics.SMFSecondaryAuthPending.Dec()
+	if _, ok := s.pendingAuth[smContextRef]; !ok {
+		return false
 	}
+	delete(s.pendingAuth, smContextRef)
+	metrics.SMFSecondaryAuthPending.Dec()
+	return true
+}
+
+// setPendingAuthState records the state of a pending entry, which concurrent requests share.
+func (s *Server) setPendingAuthState(p *pendingSecondaryAuth, state secondaryAuthState) {
+	s.pendingAuthMu.Lock()
+	defer s.pendingAuthMu.Unlock()
+	p.State = state
+}
+
+// freePendingAuthAddresses returns the address material reserved for pending to its pools; it is all a
+// pending context holds (no PCF association, N4 session or stored record yet). Only the caller whose
+// deletePendingAuth returned true may call it.
+func (s *Server) freePendingAuthAddresses(pending *pendingSecondaryAuth) {
+	if pending.IPv4 != nil {
+		if pool, _ := s.poolForDNN(stripDNNOperatorID(pending.DNN)); pool != nil {
+			pool.Release(pending.IPv4)
+		}
+	}
+	if pending.V6Prefix != nil {
+		if v6pool := s.ipv6Pools[pending.PoolDNN]; v6pool != nil {
+			v6pool.Release(pending.V6Prefix)
+		}
+	}
+}
+
+// pendingAuthFor lists the pending secondary authentications of one SUPI + PDU Session ID.
+func (s *Server) pendingAuthFor(supi string, psi uint8) []*pendingSecondaryAuth {
+	s.pendingAuthMu.Lock()
+	defer s.pendingAuthMu.Unlock()
+	var found []*pendingSecondaryAuth
+	for _, p := range s.pendingAuth {
+		if p.SUPI == supi && p.PDUSessionID == psi {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
+// logAuthAlreadyFinished records that the pending entry was removed by someone else.
+func logAuthAlreadyFinished(ctx context.Context, pending *pendingSecondaryAuth, log *slog.Logger) {
+	log.InfoContext(ctx, "secondary authentication result ignored: already finished or context replaced",
+		"interface", "N1", "direction", "IN", "spec_ref", secondaryAuthSpecRef,
+		"supi", pending.SUPI, "pdu_session_id", pending.PDUSessionID, "smContextRef", pending.SmContextRef)
 }
 
 // startSecondaryAuth gates PDU Session Establishment on a DN-AAA EAP exchange
@@ -363,11 +418,11 @@ func (s *Server) handleSecondaryAuthComplete(w http.ResponseWriter, r *http.Requ
 		"spec_ref", "TS 23.502 §4.3.2.3 step 5",
 		"supi", pending.SUPI, "pdu_session_id", psi, "dnn", pending.DNN,
 	)
-	pending.State = authStateAwaitingAAA
+	s.setPendingAuthState(pending, authStateAwaitingAAA)
 
 	// Detach from the HTTP request context (which is cancelled the instant
 	// this handler returns) but still bound by the DN-AAA relay timeout.
-	detached := context.WithoutCancel(r.Context())
+	detached := logging.WithCorrelationID(context.WithoutCancel(r.Context()), r.Header.Get("X-Correlation-Id"))
 	aaCtx, cancel := context.WithTimeout(detached, SecondaryAuthDNAAATimeout)
 	terminal, aaErr := s.dnAAA.Authenticate(aaCtx, pending.DNN, eapResp)
 	cancel()
@@ -411,10 +466,18 @@ func (s *Server) handleSecondaryAuthComplete(w http.ResponseWriter, r *http.Requ
 // PDU SESSION ESTABLISHMENT ACCEPT (carrying EAP-Success, IEI 0x78) towards
 // the UE. Ref: TS 23.502 §4.3.2.3 steps 7-9.
 func (s *Server) completeSecondaryAuth(ctx context.Context, pending *pendingSecondaryAuth, eapSuccess []byte, log *slog.Logger) {
-	s.deletePendingAuth(pending.SmContextRef)
-	pending.State = authStateAuthorized
+	// The establishment lock is held from the removal of the pending entry until the Session is
+	// stored: a colliding CreateSMContext (releaseStaleSessions) finds one of the two.
+	// Lock order: establishment lock, then pendingAuthMu or sessionMu.
+	unlockEst := sync.OnceFunc(s.lockEstablishment(pending.SUPI, pending.PDUSessionID))
+	defer unlockEst()
+	if !s.deletePendingAuth(pending.SmContextRef) {
+		logAuthAlreadyFinished(ctx, pending, log)
+		return
+	}
+	s.setPendingAuthState(pending, authStateAuthorized)
 
-	subQoS := s.fetchSubscribedQoS(ctx, pending.SUPI, pending.DNN, pending.Slice)
+	subQoS := pending.SubQoS // subscription fetched at CreateSMContext (SMF-015)
 	ueIPv4Str := ""
 	if pending.IPv4 != nil {
 		ueIPv4Str = pending.IPv4.String()
@@ -448,13 +511,14 @@ func (s *Server) completeSecondaryAuth(ctx context.Context, pending *pendingSeco
 		UEIPv6Prefix:   v6PrefixStr,
 		Features:       pending.Features,
 		Capability5GSM: pending.Capability5GSM,
+
+		SMContextStatusURI: pending.SMContextStatusURI,
 	}
-	s.sessionMu.Lock()
-	s.sessions[pending.SmContextRef] = sess
-	s.sessionMu.Unlock()
+	s.storeSessionOrHold(ctx, pending.SmContextRef, sess)
 	s.persistSession(ctx, pending.SmContextRef, sess)
 	metrics.PDUSessionTotal.WithLabelValues("SMF", pending.DNN, "OK").Inc()
 	metrics.PDUSessionsActive.WithLabelValues("SMF", pending.DNN).Inc()
+	unlockEst()
 
 	if pending.IPv4 != nil || pduTypeNeedsIPv6(pending.GrantedType) {
 		go s.sendPFCPSessionEstablishment(context.Background(), sess)
@@ -523,28 +587,18 @@ func (s *Server) completeSecondaryAuth(ctx context.Context, pending *pendingSeco
 // carrying EAP-Failure in IEI 0x78) towards the UE. No N4 session is ever
 // created. Ref: TS 24.501 §9.11.4.2, TS 23.502 §4.3.2.3.
 func (s *Server) rejectSecondaryAuth(ctx context.Context, pending *pendingSecondaryAuth, eapFailure []byte, log *slog.Logger) {
-	s.deletePendingAuth(pending.SmContextRef)
-	pending.State = authStateRejected
+	if !s.deletePendingAuth(pending.SmContextRef) {
+		logAuthAlreadyFinished(ctx, pending, log)
+		return
+	}
+	s.setPendingAuthState(pending, authStateRejected)
 
 	s.sessionMu.Lock()
 	delete(s.sessions, pending.SmContextRef)
 	s.sessionMu.Unlock()
 	s.deleteSession(ctx, pending.SmContextRef)
 
-	if pending.IPv4 != nil {
-		pool := s.ipPools[pending.DNN]
-		if pool == nil {
-			pool = s.ipPools["internet"]
-		}
-		if pool != nil {
-			pool.Release(pending.IPv4)
-		}
-	}
-	if pending.V6Prefix != nil {
-		if v6pool := s.ipv6Pools[pending.DNN]; v6pool != nil {
-			v6pool.Release(pending.V6Prefix)
-		}
-	}
+	s.freePendingAuthAddresses(pending)
 
 	metrics.PDUSessionTotal.WithLabelValues("SMF", pending.DNN, "FAILURE").Inc()
 
@@ -570,6 +624,13 @@ func (s *Server) rejectSecondaryAuth(ctx context.Context, pending *pendingSecond
 		log.Warn("secondary auth: N1N2MessageTransfer for ESTABLISHMENT REJECT failed",
 			"error", err, "spec_ref", "TS 29.518 §5.2.2.3")
 	}
+	// After the N1 reject, also when that push failed: the AMF must drop the SM context it got with
+	// the 201. No cause value describes a DN-AAA rejection. Ref: TS 23.502 §4.3.2.2.1 step 18.
+	s.startStatusNotify(smStatusNotice{
+		uri: pending.SMContextStatusURI, ref: pending.SmContextRef, supi: pending.SUPI,
+		psi: pending.PDUSessionID, trigger: notifyTriggerSecondaryAuth,
+		corrID: logging.CorrelationID(ctx),
+	})
 }
 
 // capability5GSMOf returns the decoded 5GSM capability of req, nil-safe.

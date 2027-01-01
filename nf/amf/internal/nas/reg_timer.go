@@ -179,6 +179,7 @@ func (h *Handler) abortRegProc(ue *amfctx.UEContext, log *slog.Logger) {
 	stage := ue.RegStage()
 	if stage == amfctx.RegStageAcceptSent {
 		prior, _ := ue.AbortRegAccept()
+		h.DeliverStoredUEPolicy(ue) // the UE is 5GMM-REGISTERED now
 		log.Info("registration aborted - UE enters 5GMM-REGISTERED, context kept",
 			"prior_registered", prior, "result", "FAILURE")
 		return

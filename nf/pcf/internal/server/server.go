@@ -115,6 +115,7 @@ func (s *Server) buildOverrideDnnData(supi string) map[string]types.SmPolicyDnnD
 // that bucket when no overrides remain — and writes the result back. This keeps
 // directly-provisioned per-S-NSSAI slices intact (the PCF only manages its own
 // bucket, it does not own the whole document).
+// base must already carry "supi"; the failure lines do not add it again.
 func (s *Server) persistSmPolicyToUDR(ctx context.Context, base *slog.Logger, supi string) {
 	if s.udrClient == nil {
 		return
@@ -127,7 +128,7 @@ func (s *Server) persistSmPolicyToUDR(ctx context.Context, base *slog.Logger, su
 	cur, err := s.udrClient.GetSmPolicyData(ctx, supi)
 	if err != nil {
 		udrLog.Warn("UDR read before write-through failed (override applied in-memory only)",
-			"supi", supi, "error", err, "result", "FAILURE")
+			"error", err, "result", "FAILURE")
 		return
 	}
 	if cur == nil {
@@ -144,7 +145,7 @@ func (s *Server) persistSmPolicyToUDR(ctx context.Context, base *slog.Logger, su
 	}
 	if err := s.udrClient.PutSmPolicyData(ctx, cur); err != nil {
 		udrLog.Warn("UDR PutSmPolicyData failed (override applied in-memory only)",
-			"supi", supi, "error", err, "result", "FAILURE")
+			"error", err, "result", "FAILURE")
 	}
 }
 
@@ -167,6 +168,11 @@ type Server struct {
 	// Protected by policiesMu (same lock as policies for simplicity).
 	// Ref: TS 29.521 §5.2.2.3
 	bsfBindingIDs map[string]string
+
+	// recoveryTime is the start time of this server instance (RFC 3339, UTC,
+	// sub-second), set once in New and read-only afterwards; tests may override
+	// it before serving. Ref: TS 29.521 §5.6.2.2, TS 23.527 §6.4.2 step 4.
+	recoveryTime string
 
 	// profile gates the supportedFeatures wire behaviour (decisions D1/D2,
 	// dev/REL19_PROGRAM.md §2); nil behaves as rel17. cats holds the producer
@@ -200,6 +206,9 @@ type Server struct {
 	// Ref: TS 29.514 §5.2.2.2 (Create), §4.2.4.2 (Delete)
 	appSessions   map[string]AppSessionContext
 	appSessionsMu sync.Mutex
+
+	// uePolicy delivers the UE policy through the AMF (ue_policy_delivery.go).
+	uePolicy *uePolicyEngine
 }
 
 // AMPolicyAssociation holds an AMF AM policy association record.
@@ -241,11 +250,13 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		policies:          make(map[string]map[string]interface{}),
 		smPolicyOverrides: make(map[string]SMPolicyOverride),
 		bsfBindingIDs:     make(map[string]string),
+		recoveryTime:      time.Now().UTC().Format(time.RFC3339Nano),
 		amPolicies:        make(map[string]AMPolicyAssociation),
 		rfspOverrides:     make(map[string]int),
 		appSessions:       make(map[string]AppSessionContext),
 	}
 	s.SetCatalogs(Catalogs{})
+	s.uePolicy = newUEPolicyEngine(s)
 	if cfg.SBI.FQDN == "" {
 		s.logger.Warn("sbi.fqdn not set: Location authority taken from the request Host",
 			"spec_ref", "TS 29.501 §4.4.1")
@@ -259,10 +270,13 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	// SM Policy Association Delete — custom "delete" operation, POST with
 	// SmPolicyDeleteData. Ref: TS 29.512 §4.2.5.2, §5.3.3.4.2 (YAML POST .../delete).
 	mux.HandleFunc("POST /npcf-smpolicycontrol/v1/sm-policies/{smPolicyId}/delete", s.handleDeleteSmPolicyPost)
-	// N15 — Npcf_UEPolicyControl (URSP). Ref: TS 29.525 §5.2; YAML paths
+	// N15 — Npcf_UEPolicyControl (URSP). Ref: TS 29.525 §5.3; YAML paths
 	// {apiRoot}/npcf-ue-policy-control/v1/policies[/{polAssoId}].
 	mux.HandleFunc("POST /npcf-ue-policy-control/v1/policies", s.handleCreateUEPolicy)
 	mux.HandleFunc("DELETE /npcf-ue-policy-control/v1/policies/{polAssoId}", s.handleDeleteUEPolicy)
+	// Namf callbacks of the UE policy delivery. Ref: TS 29.518 §5.2.2.3.
+	mux.HandleFunc("POST "+uePolicyCallbackRoot+"{supi}"+pathN1MessageNotify, s.handleN1MessageNotify)
+	mux.HandleFunc("POST "+uePolicyCallbackRoot+"{supi}"+pathTransferFailure+"/{polAssoId}", s.handleTransferFailure)
 	// N15 — Npcf_AMPolicyControl (AM policy: RFSP + service area restrictions)
 	// Ref: TS 29.507 §4.2.2; YAML server url {apiRoot}/npcf-am-policy-control/v1
 	mux.HandleFunc("POST /npcf-am-policy-control/v1/policies", s.handleCreateAMPolicy)
@@ -284,7 +298,8 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	var tlsCfg *tls.Config
-	if cfg.SBI.TLS.CertFile != "" && cfg.SBI.TLS.KeyFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if cfg.SBI.TLS.CertFile != "" || cfg.SBI.TLS.KeyFile != "" {
 		var err error
 		tlsCfg, err = loadTLSConfig(cfg.SBI.TLS.CertFile, cfg.SBI.TLS.KeyFile, cfg.SBI.TLS.CAFile)
 		if err != nil {
@@ -305,6 +320,8 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 
 func (s *Server) Start(ctx context.Context) error {
 	s.logger.Info("PCF SBI server listening", "addr", s.cfg.SBI.Address)
+	// The UE policy deliveries live as long as the server.
+	defer s.CloseUEPolicyDelivery()
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -418,13 +435,13 @@ func (s *Server) handleCreateSmPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	s.policiesMu.Unlock()
 
-	// Tier 3 — SM Policy Data from the UDR (N36, TS 29.519 §5.6.2.4). Consulted
+	// Tier 3 — SM Policy Data from the UDR (N36, TS 29.519 §5.2.5). Consulted
 	// only when no in-memory override matches; it is authoritative repository
 	// policy and beats the UDM subscription default. Fail-open on any error so
 	// the decision is unchanged when the UDR is absent/unreachable.
 	if !ok && s.udrClient != nil {
 		udrLog := dirLog(base, "N36", dirOut, udrQuerySpecRef)
-		if data, err := s.udrClient.GetSmPolicyData(r.Context(), supi); err != nil {
+		if data, err := s.udrClient.GetSmPolicyData(ctx, supi); err != nil {
 			udrLog.Warn("UDR GetSmPolicyData failed (using subscription/defaults)", "error", err, "result", "FAILURE")
 		} else if d, found := resolveSmPolicyDnnData(data, dnn); found {
 			if d.FiveQI != 0 {
@@ -517,40 +534,59 @@ func (s *Server) handleCreateSmPolicy(w http.ResponseWriter, r *http.Request) {
 				PcfFqdn:  s.cfg.SBI.FQDN,
 				PcfId:    s.cfg.NFInstanceID,
 			}
-			bsfLog := dirLog(base, "Nbsf", dirOut, "TS 29.521 §5.2.2.2").With(
+			// Rel-19 only: legacy profiles keep the request byte-identical.
+			if features.SpecLiteral(s.profile) {
+				bindingReq.PcfIpEndPoints = pcfIPEndPoints(s.cfg.SBI.Address, s.cfg.SBI.FQDN)
+				bindingReq.RecoveryTime = s.recoveryTime
+			}
+			bsfLog := dirLog(base, "Nbsf", dirOut, "TS 29.521 §4.2.2.2").With(
 				"supi", supi,
 				"dnn", dnn,
 				"ipv4_addr", ueIPv4,
 			)
-			policyIDCopy := smPolicyId
-			go func() {
-				bsfCtx := context.Background()
-				bindingID, err := s.bsfClient.RegisterBinding(bsfCtx, bindingReq)
-				if err != nil {
-					// 403 EXISTING_BINDING_INFO_FOUND is idempotent — log at Info.
-					if strings.Contains(err.Error(), "403") {
-						bsfLog.Info("BSF binding already exists (idempotent)",
-							"binding_id", bindingID, "result", "OK", "cause", "EXISTING_BINDING_INFO_FOUND")
-					} else {
-						bsfLog.Warn("BSF RegisterBinding failed (fail-open)",
-							"error", err, "result", "FAILURE")
-					}
-					// Store whatever bindingId was extracted from the 403 body (may be "").
-					if bindingID != "" {
-						s.policiesMu.Lock()
-						s.bsfBindingIDs[policyIDCopy] = bindingID
-						s.policiesMu.Unlock()
-					}
-					return
-				}
-				bsfLog.Info("BSF binding registered",
-					"binding_id", bindingID, "result", "OK")
-				s.policiesMu.Lock()
-				s.bsfBindingIDs[policyIDCopy] = bindingID
-				s.policiesMu.Unlock()
-			}()
+			if features.SpecLiteral(s.profile) && bindingReq.PcfIpEndPoints == nil {
+				bsfLog.Warn("PCF SBI port not advertised in BSF binding, consumers will use the default port 443",
+					"sbi_address", s.cfg.SBI.Address, "cause", "PCF_PORT_NOT_ADVERTISED")
+			}
+			go s.registerBSFBinding(bsfLog, smPolicyId, bindingReq)
 		}
 	}
+}
+
+// procPcfBindingRegister is the procedure label of the Nbsf_Management_Register
+// outcome in fivegc_procedure_total.
+const procPcfBindingRegister = "PcfBindingRegister"
+
+// registerBSFBinding registers the PCF binding of one SM policy with the BSF,
+// fail-open, and stores the returned bindingId. The outcome is counted as OK,
+// REJECT (403: the BSF kept its existing binding) or FAILURE. No bindingId is
+// stored unless the BSF accepted the register.
+// Ref: TS 29.521 §4.2.2.2
+func (s *Server) registerBSFBinding(bsfLog *slog.Logger, smPolicyID string, bindingReq *PcfBindingRequest) {
+	bsfCtx := context.Background()
+	bindingID, err := s.bsfClient.RegisterBinding(bsfCtx, bindingReq)
+	if err != nil {
+		var rejected *BindingRejectedError
+		if errors.As(err, &rejected) {
+			metrics.ProcedureTotal.WithLabelValues("PCF", procPcfBindingRegister, "REJECT").Inc()
+			bsfLog.Warn("BSF rejected the PCF binding (fail-open)",
+				"result", "REJECT", "cause", rejected.Cause)
+			return
+		}
+		metrics.ProcedureTotal.WithLabelValues("PCF", procPcfBindingRegister, "FAILURE").Inc()
+		bsfLog.Warn("BSF RegisterBinding failed (fail-open)",
+			"error", err, "result", "FAILURE")
+		return
+	}
+	metrics.ProcedureTotal.WithLabelValues("PCF", procPcfBindingRegister, "OK").Inc()
+	attrs := []any{"binding_id", bindingID, "result", "OK"}
+	if len(bindingReq.PcfIpEndPoints) > 0 {
+		attrs = append(attrs, "pcf_port", bindingReq.PcfIpEndPoints[0].Port)
+	}
+	bsfLog.Info("BSF binding registered", attrs...)
+	s.policiesMu.Lock()
+	s.bsfBindingIDs[smPolicyID] = bindingID
+	s.policiesMu.Unlock()
 }
 
 // smPolicyDeleteSpecRef is the step-level clause for the Delete service
@@ -814,7 +850,7 @@ func (s *Server) handleSetQoSOverride(w http.ResponseWriter, r *http.Request) {
 	s.smPolicyOverrides[overrideKey(supi, ov.DNN)] = ov
 	s.policiesMu.Unlock()
 	// Write-through to the UDR (N36) so the policy is repository-backed.
-	s.persistSmPolicyToUDR(r.Context(), base, supi)
+	s.persistSmPolicyToUDR(logging.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-Id")), base, supi)
 	out.Info("QoS override set", "dnn", ov.DNN, "5qi", ov.FiveQI,
 		"ambr_uplink", ov.AMBRUplink, "ambr_downlink", ov.AMBRDownlink, "result", "OK")
 	w.Header().Set("Content-Type", "application/json")
@@ -906,7 +942,7 @@ func (s *Server) handleDeleteQoSOverride(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// Reflect the removal in the UDR (N36).
-	s.persistSmPolicyToUDR(r.Context(), base, supi)
+	s.persistSmPolicyToUDR(logging.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-Id")), base, supi)
 	out.Info("QoS override deleted", "key", key, "result", "OK")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1134,14 +1170,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 // loadTLSConfig builds the SBI server TLS configuration: mutual TLS (SBA is
 // always mTLS) - every client must present a certificate signed by caFile
 // (sbi.tls.ca_file). NextProtos is set here, before http2.ConfigureServer runs
-// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §4.4.2.
+// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
 func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("cert/key not configured")
+		return nil, errors.New("pcf: server: cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pcf: server: load TLS cert: %w", err)
 	}
 	caPEM, err := os.ReadFile(caFile)
 	if err != nil {

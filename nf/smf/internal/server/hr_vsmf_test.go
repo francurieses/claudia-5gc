@@ -50,6 +50,7 @@ type vupfStub struct {
 	est      []*pfcpmsg.SessionEstablishmentRequest
 	mod      []*pfcpmsg.SessionModificationRequest
 	dels     int
+	deleted  chan struct{} // one signal per Session Deletion Request received
 }
 
 func newVUPFStub(t *testing.T) *vupfStub {
@@ -58,7 +59,8 @@ func newVUPFStub(t *testing.T) *vupfStub {
 	if err != nil {
 		t.Fatalf("listen stub V-UPF: %v", err)
 	}
-	f := &vupfStub{conn: conn, estCause: pfcpie.CauseRequestAccepted, modCause: pfcpie.CauseRequestAccepted, delCause: pfcpie.CauseRequestAccepted}
+	f := &vupfStub{conn: conn, estCause: pfcpie.CauseRequestAccepted, modCause: pfcpie.CauseRequestAccepted, delCause: pfcpie.CauseRequestAccepted,
+		deleted: make(chan struct{}, 16)}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -84,6 +86,10 @@ func newVUPFStub(t *testing.T) *vupfStub {
 				rsp = pfcpmsg.NewSessionModificationResponse(0, 0, m.SEID(), m.Sequence(), 0, pfcpie.NewCause(mc))
 			case *pfcpmsg.SessionDeletionRequest:
 				f.dels++
+				select {
+				case f.deleted <- struct{}{}:
+				default:
+				}
 				rsp = pfcpmsg.NewSessionDeletionResponse(0, 0, m.SEID(), m.Sequence(), 0, pfcpie.NewCause(f.delCause))
 			}
 			f.mu.Unlock()

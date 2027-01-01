@@ -112,6 +112,9 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	// builds on the world of the Xn steps above.
 	initHandoverSMFLegSteps(sc)
 
+	// Abort / late-message handling of the N2 handover (AMF-013), same world.
+	initN2HandoverAbortSteps(sc)
+
 	// O&M-triggered AN release (TS 23.502 §4.2.6, TS 38.413 §8.3.3) — in-process:
 	// real mgmt routes + real ngap.Server with a fake SCTP transport.
 	initANReleaseNwSteps(sc)
@@ -144,6 +147,14 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	// Roaming registration over N32 (ROAM-001; TS 23.502 §4.2.2.2.2, TS 33.501 §6.1.3.2) —
 	// in-process: real NAS + registration handlers with roaming.Router, httptest vSEPP/AUSF/UDM mocks.
 	initRoamingRegistrationSteps(sc)
+
+	// NG Setup served-TA enforcement + unserved-TAI Registration Reject #15 (AMF-046;
+	// TS 38.413 §8.7.1, TS 24.501 §5.5.1.2.5) — in-process: real ngap.Server and NAS handler.
+	initNgSetupSteps(sc)
+
+	// N2 handover abort on UE re-attach / UE context removal (AMF-013; T17, T18) —
+	// in-process: real ngap.Server and NAS handler.
+	initN2HandoverReattachSteps(sc)
 }
 
 func TestFeatures(t *testing.T) {
@@ -158,7 +169,16 @@ func TestFeatures(t *testing.T) {
 			// feature_negotiation.feature runs strictly in its own runners:
 			// @namf-producer in TestFeatureNegotiationProducer (this package),
 			// @nsmf-consumer in nf/amf/cmd/amf (TestFeatureNegotiationConsumer).
-			Tags:     "~@es3xx && ~@nsmf-consumer && ~@namf-producer",
+			// sm_context_release.feature and sm_context_status_notify.feature
+			// run in nf/amf/cmd/amf as well.
+			// n2_handover_abort.feature (@n2-abort) runs strictly in
+			// TestN2HandoverAbortFeatures, n2_handover_reattach.feature
+			// (@n2-reattach) in TestN2HandoverReattachFeatures.
+			// ue_policy_delivery.feature (@ue-policy) runs strictly in
+			// nf/amf/cmd/amf (TestUEPolicyDeliveryFeatures).
+			// overload_control.feature (@overload-control) runs strictly in
+			// TestOverloadControlFeatures.
+			Tags:     "~@es3xx && ~@nsmf-consumer && ~@namf-producer && ~@smctx-release && ~@smctx-status-create && ~@smctx-status-callback && ~@n2-abort && ~@n2-reattach && ~@sdm-notify && ~@sdm-notify-get && ~@ue-policy && ~@overload-control",
 			TestingT: t,
 		},
 	}

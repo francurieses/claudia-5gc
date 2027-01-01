@@ -100,7 +100,7 @@ func (p *ndPCF) DeleteAMPolicyAssociation(_ context.Context, id string) error {
 }
 
 // ndSender is the NAS handler sender: the real NGAP server plus the SMF release
-// over HTTP (cmd/amf HTTPSMFClient.DeleteSMContext contract, via ntsrSender). It
+// over HTTP (cmd/amf HTTPSMFClient rel17 release contract, via ntsrSender). It
 // counts DL NAS send attempts, successful or not.
 type ndSender struct {
 	*amfngap.Server
@@ -115,8 +115,8 @@ func (s *ndSender) SendDownlinkNASTransport(ue *amfctx.UEContext, pdu []byte) er
 	return s.Server.SendDownlinkNASTransport(ue, pdu)
 }
 
-func (s *ndSender) DeleteSMContext(ctx context.Context, ref string) error {
-	return (&ntsrSender{w: ntsrW}).DeleteSMContext(ctx, ref)
+func (s *ndSender) ReleaseSMContext(ctx context.Context, ref string, data nasmsg.SMContextReleaseData) error {
+	return (&ntsrSender{w: ntsrW}).ReleaseSMContext(ctx, ref, data)
 }
 
 // ndClock is a virtual clock for the supervision timers (T3522 / guard).
@@ -353,7 +353,7 @@ func (w *ndWorld) deregHandler(ctx context.Context, ue *amfctx.UEContext, reason
 	supi := ue.SUPI
 	ue.Unlock()
 	for _, r := range refs {
-		_ = w.sender.DeleteSMContext(ctx, r)
+		_ = w.sender.ReleaseSMContext(ctx, r, nasmsg.SMContextReleaseData{})
 	}
 	if supi != "" {
 		if id := ue.TakeSDMSubscriptionID(); id != "" {

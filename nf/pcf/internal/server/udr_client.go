@@ -5,24 +5,29 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 
 	"github.com/francurieses/claudia-5gc/shared/capability"
+	"github.com/francurieses/claudia-5gc/shared/logging"
 	"github.com/francurieses/claudia-5gc/shared/sbi/features"
 	"github.com/francurieses/claudia-5gc/shared/types"
 )
 
 // UDRClient is the PCF's interface to the UDR for policy data retrieval.
-// Ref: TS 29.504 §5.2.13 (Nudr_DataRepository, policy-data resource)
+// Ref: TS 29.504 §5.2.2 (Nudr_DataRepository); TS 29.519 §5.2.4, §5.2.5
+// (policy-data resources)
 type UDRClient interface {
-	// GetPolicySubscription returns URSP rules for a SUPI.
+	// GetPolicySubscription returns URSP rules for a SUPI (TS 29.519 §5.2.4).
 	// Returns nil, nil when no per-subscriber override exists.
 	GetPolicySubscription(ctx context.Context, supi string) (*types.PolicySubscription, error)
 
 	// GetSmPolicyData returns the subscriber's SM policy data (per-S-NSSAI/DNN
-	// authorized QoS). Returns nil, nil when none is provisioned. TS 29.519 §5.6.2.4.
+	// authorized QoS). Returns nil, nil when none is provisioned. TS 29.519
+	// §5.2.5, data type §5.4.2.5.
 	GetSmPolicyData(ctx context.Context, supi string) (*types.SmPolicyData, error)
 	// PutSmPolicyData persists the subscriber's SM policy data through Nudr_DR.
 	PutSmPolicyData(ctx context.Context, data *types.SmPolicyData) error
@@ -55,16 +60,87 @@ func suppFeatQuery(offer string) string {
 	return "?" + url.Values{udrQuerySuppFeat: {offer}}.Encode()
 }
 
+const (
+	// udrPolicyDataRoot is the policy-data root of Nudr_DataRepository.
+	udrPolicyDataRoot = "/nudr-dr/v2/policy-data/"
+	// udrResUEPolicySet is the UEPolicySet resource (TS 29.519 §5.2.4).
+	udrResUEPolicySet = "ue-policy-set"
+	// udrResSMData is the SessionManagementPolicyData resource (TS 29.519 §5.2.5).
+	udrResSMData = "sm-data"
+	// udrProblemMediaType marks an application error from a UDR that knows
+	// the route (TS 29.500 §5.2.7).
+	udrProblemMediaType = "application/problem+json"
+	// udrMaxDrainBytes bounds the read of a discarded response body.
+	udrMaxDrainBytes = 4 << 10
+)
+
+// doPolicyData sends one policy-data request on the path of the TS 29.519
+// OpenAPI (policy-data/ues/{ueId}/{resource}, identical in Rel-17 and Rel-19).
+//
+// Rolling upgrade: a 404 that is not application/problem+json means an old UDR
+// without that route, so the request is repeated once on the deprecated path
+// without the "ues" segment. Nothing is cached between requests. query is ""
+// or starts with "?"; body is nil for GET. The caller closes the returned body.
+func (c *HTTPUDRClient) doPolicyData(ctx context.Context, method, supi, resource, query string, body []byte) (*http.Response, error) {
+	ueID := url.PathEscape(supi)
+	send := func(prefix string) (*http.Response, error) {
+		var rd io.Reader
+		if body != nil {
+			rd = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+udrPolicyDataRoot+prefix+ueID+"/"+resource+query, rd)
+		if err != nil {
+			return nil, fmt.Errorf("new request: %w", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req.Header.Set("Accept", "application/json")
+		}
+		return c.client.Do(req)
+	}
+
+	resp, err := send("ues/")
+	if err != nil || !unknownRoute(resp) {
+		return resp, err
+	}
+	// Best effort drain so the connection can be reused; the body is discarded.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, udrMaxDrainBytes))
+	_ = resp.Body.Close()
+	c.logLegacyFallback(ctx, method, supi, resource)
+	return send("")
+}
+
+// unknownRoute reports a 404 that does not come from a UDR resource handler.
+func unknownRoute(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusNotFound {
+		return false
+	}
+	// A missing or unparsable Content-Type leaves mt empty or partial.
+	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	return mt != udrProblemMediaType
+}
+
+// logLegacyFallback records the repeat on the deprecated policy-data path. The
+// configured logger already carries "nf".
+func (c *HTTPUDRClient) logLegacyFallback(ctx context.Context, method, supi, resource string) {
+	base := c.logger
+	if base == nil {
+		base = slog.Default().With("nf", "PCF")
+	}
+	specRef := "TS 29.519 §5.2.5"
+	if resource == udrResUEPolicySet {
+		specRef = "TS 29.519 §5.2.4"
+	}
+	logging.NewProcedureLogger(logging.WithSUPI(ctx, supi), base, "PolicyDataAccess").WarnContext(ctx,
+		"UDR does not serve the policy-data/ues path, repeating on the deprecated path",
+		"interface", "N36", "direction", "OUT", "spec_ref", specRef,
+		"method", method, "resource", resource)
+}
+
 func (c *HTTPUDRClient) GetPolicySubscription(ctx context.Context, supi string) (*types.PolicySubscription, error) {
 	offer := c.offer()
-	u := c.baseURL + "/nudr-dr/v2/policy-data/" + supi + "/ue-policy-set" + suppFeatQuery(offer)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, fmt.Errorf("pcf: udr client: new request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.client.Do(req)
+	resp, err := c.doPolicyData(ctx, http.MethodGet, supi, udrResUEPolicySet, suppFeatQuery(offer), nil)
 	if err != nil {
 		return nil, fmt.Errorf("pcf: udr client: GET policy: %w", err)
 	}
@@ -91,14 +167,7 @@ func (c *HTTPUDRClient) GetPolicySubscription(ctx context.Context, supi string) 
 
 func (c *HTTPUDRClient) GetSmPolicyData(ctx context.Context, supi string) (*types.SmPolicyData, error) {
 	offer := c.offer()
-	u := c.baseURL + "/nudr-dr/v2/policy-data/" + supi + "/sm-data" + suppFeatQuery(offer)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, fmt.Errorf("pcf: udr client: new request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.client.Do(req)
+	resp, err := c.doPolicyData(ctx, http.MethodGet, supi, udrResSMData, suppFeatQuery(offer), nil)
 	if err != nil {
 		return nil, fmt.Errorf("pcf: udr client: GET sm-data: %w", err)
 	}
@@ -124,18 +193,11 @@ func (c *HTTPUDRClient) GetSmPolicyData(ctx context.Context, supi string) (*type
 }
 
 func (c *HTTPUDRClient) PutSmPolicyData(ctx context.Context, data *types.SmPolicyData) error {
-	putURL := c.baseURL + "/nudr-dr/v2/policy-data/" + data.SUPI + "/sm-data"
 	body, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("pcf: udr client: marshal sm-data: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("pcf: udr client: new request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(req)
+	resp, err := c.doPolicyData(ctx, http.MethodPut, data.SUPI, udrResSMData, "", body)
 	if err != nil {
 		return fmt.Errorf("pcf: udr client: PUT sm-data: %w", err)
 	}

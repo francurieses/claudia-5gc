@@ -62,11 +62,13 @@ type UERecord struct {
 	SecurityCtx SecurityRecord `json:"security_ctx"`
 	RawUESecCap []byte         `json:"raw_ue_sec_cap,omitempty"`
 	// Capability5GMM holds the 5GMM capability IE value octets (TS 24.501 §9.11.3.1).
-	Capability5GMM   []byte             `json:"capability_5gmm,omitempty"`
-	AllowedNSSAI     []SNSSAIRecord     `json:"allowed_nssai"`
-	RequestedNSSAI   []SNSSAIRecord     `json:"requested_nssai,omitempty"`
-	SubscribedAMBRUL uint64             `json:"subscribed_ambr_ul"`
-	SubscribedAMBRDL uint64             `json:"subscribed_ambr_dl"`
+	Capability5GMM   []byte         `json:"capability_5gmm,omitempty"`
+	AllowedNSSAI     []SNSSAIRecord `json:"allowed_nssai"`
+	RequestedNSSAI   []SNSSAIRecord `json:"requested_nssai,omitempty"`
+	SubscribedAMBRUL uint64         `json:"subscribed_ambr_ul"`
+	SubscribedAMBRDL uint64         `json:"subscribed_ambr_dl"`
+	// AMData is the change-tracked am-data, written by rel19 only (optional).
+	AMData           *AMDataRecord      `json:"am_data,omitempty"`
 	PDUSessions      []PDUSessionRecord `json:"pdu_sessions"`
 	RegistrationTime time.Time          `json:"registration_time"`
 	LastActivity     time.Time          `json:"last_activity"`
@@ -130,6 +132,25 @@ type SNSSAIRecord struct {
 	SST uint8  `json:"sst"`
 	SD  string `json:"sd,omitempty"`
 	DNN string `json:"dnn,omitempty"` // portal-assigned preferred DNN; empty = no preference
+	// SubjectToNSSAA is recorded for the subscribed lists of AMDataRecord.
+	SubjectToNSSAA bool `json:"subject_to_nssaa,omitempty"`
+}
+
+// AMDataRecord is the serialisable change-tracked am-data (TS 29.503 §6.1.6.2.4).
+//
+// oapi: none PostgreSQL context_json record, not an SBI body
+type AMDataRecord struct {
+	GPSI                        string         `json:"gpsi,omitempty"`
+	SubscribedNSSAI             []SNSSAIRecord `json:"subscribed_nssai,omitempty"`
+	DefaultNSSAI                []SNSSAIRecord `json:"default_nssai,omitempty"`
+	RATRestrictions             []string       `json:"rat_restrictions,omitempty"`
+	PrimaryRATRestrictions      *[]string      `json:"primary_rat_restrictions,omitempty"`
+	AllowedRATs                 *[]string      `json:"allowed_rats,omitempty"`
+	CoreNetworkTypeRestrictions []string       `json:"core_network_type_restrictions,omitempty"`
+	// ConfigUpdate is the pending subscription-driven configuration update.
+	ConfigUpdate *ConfigUpdateRecord `json:"config_update,omitempty"`
+	// Stale: a notified change is still to be fetched.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // PDUSessionRecord is a serialisable PDU session entry.
@@ -144,4 +165,16 @@ type PDUSessionRecord struct {
 	PDUSessionType string       `json:"pdu_session_type"`
 	QFIs           []uint8      `json:"qfis,omitempty"`
 	N2SmTransfer   []byte       `json:"n2_sm_transfer,omitempty"`
+	// NotifyID of the smContextStatusUri (rel19 only). Ref: TS 29.502 §5.2.2.5.1.
+	NotifyID string `json:"notify_id,omitempty"`
+}
+
+// ConfigUpdateRecord is the serialisable pending UE configuration update of a
+// subscribed NSSAI change (TS 23.502 §4.2.4.2).
+type ConfigUpdateRecord struct {
+	CommandPending    bool           `json:"command_pending,omitempty"`
+	AwaitRegistration bool           `json:"await_registration,omitempty"`
+	WasIdle           bool           `json:"was_idle,omitempty"`
+	Removed           []SNSSAIRecord `json:"removed,omitempty"`
+	NSSAA             []SNSSAIRecord `json:"nssaa,omitempty"`
 }

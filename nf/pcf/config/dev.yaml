@@ -60,6 +60,24 @@ default_ursp:
           dnn: "internet"
           pdu_session_type: 1
 
+# UE policy push through the AMF (Namf_Communication), used when the AMF sends
+# notificationUri, guami and servingNfId. Ref: TS 23.502 §4.2.4.3.
+ue_policy_delivery:
+  # T3501: 4 retransmissions, abort on the 5th expiry (TS 24.501 §D.2.1.5 a).
+  # Keep it longer than the AMF paging guard (30 s).
+  t3501: 35s
+  # Bounded retry of a failed Subscribe or Transfer; a longer errInfo.retryAfter
+  # wins over retry_backoff. Ref: TS 29.525 §4.2.2.2.1.0.
+  retry_limit: 3
+  retry_backoff: 2s
+  # A 409 because the AMF is busy with the UE (registration, handover or higher
+  # priority request ongoing) is retried for this long instead of retry_limit
+  # times. Ref: TS 29.518 §5.2.2.3.1.2.
+  busy_retry_budget: 60s
+  # Largest UE policy container sent, in octets; a larger one is not transferred
+  # (no splitting). Ref: TS 29.525 §4.2.2.2.1.0; TS 23.502 §4.2.4.3 NOTE 1.
+  max_policy_size: 8188
+
 # Release profile (default rel19; rel17 = frozen legacy baseline). rel19 enables spec-literal
 # SBI supportedFeatures negotiation (TS 29.500 §6.6.2). NF_RELEASE_PROFILE overrides.
 # release:

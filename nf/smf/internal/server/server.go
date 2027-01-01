@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +77,9 @@ type Session struct {
 	// N4Stale is set when the UPF restarted: its PFCP session table is empty, so
 	// no N4 signalling (Deletion/Modification) must be sent for this session.
 	N4Stale bool
+	// n4Held is set while the AMF release waits for re-association after a
+	// UPF failure: no N4 signalling either. Guarded by sessionMu.
+	n4Held bool
 	// PDUSessionType is the granted type (PDUSessionTypeIPv4|IPv6|IPv4v6).
 	// Ref: TS 24.501 §9.11.4.11.
 	PDUSessionType uint8
@@ -127,8 +132,14 @@ type Session struct {
 	// (suppresses duplicate DLDRs; SMF-011). dlPagingGen/dlPagingTimer implement the
 	// dlPagingGuardTimeout guard. In-memory only. Ref: TS 23.502 §4.2.3.3 step 3a.
 	DLPagingPending bool
-	dlPagingGen     uint64
-	dlPagingTimer   *time.Timer
+	// SMContextStatusURI is the AMF callback of CreateSMContext ("" = the AMF sent none: no status
+	// notification). Set before the session is published, never changed. Ref: TS 29.502 §6.1.6.2.2.
+	SMContextStatusURI string
+	// releaseRequested is set when a ReleaseSMContext request found this session; that request then
+	// signals the release and no status notification is sent. Guarded by sessionMu.
+	releaseRequested bool
+	dlPagingGen      uint64
+	dlPagingTimer    *time.Timer
 
 	// HR holds the home-routed PDU session attributes (V-SMF / H-SMF roles);
 	// nil for a non-roaming session. In-memory only, like Features: the store
@@ -157,13 +168,17 @@ type Server struct {
 	// them so the UEs re-establish (TS 23.527 §4.3). Guarded by sessionMu.
 	orphanedByRestart []restartOrphan
 
+	// heldReleases are the sessions of a failed UPF awaiting re-association
+	// before their AMF release; heldCorrID is that detection's correlation id.
+	// Both guarded by sessionMu (pfcp_node.go).
+	heldReleases []releaseTarget
+	heldCorrID   string
+
 	// SMF-012 restart recovery (restart_recovery.go): orphan-release retry
-	// policy, association gate timeout and the first-association signal.
+	// policy and association gate timeout.
 	orphanRelease    orphanReleaseConfig
 	assocGateTimeout time.Duration
-	assocGateActive  atomic.Bool   // set by RunPFCPNodeSupervisor; the gate is off without a supervisor
-	firstAssoc       chan struct{} // closed on the first successful Association Setup of this run
-	firstAssocOnce   sync.Once
+	assocGateActive  atomic.Bool    // set by RunPFCPNodeSupervisor; the gate is off without a supervisor
 	orphanWG         sync.WaitGroup // orphan release goroutine (ends with the supervisor ctx)
 
 	cfg        *config.Config
@@ -222,6 +237,17 @@ type Server struct {
 	profile *capability.Profile
 	nsmfCat *features.Catalog
 	namfCat *features.Catalog
+
+	// SM context status notifications (sm_context_status_notify.go). The three timing fields are set
+	// by New from the smStatusNotify* constants; tests may shorten them before the first delivery.
+	statusNotifyMaxAttempts    int
+	statusNotifyAttemptTimeout time.Duration
+	statusNotifyBackoff        time.Duration
+	statusNotifyCtx            context.Context // ends at shutdown
+	statusNotifyCancel         context.CancelFunc
+	statusNotifyMu             sync.Mutex // guards statusNotifyClosed and the WaitGroup Add
+	statusNotifyClosed         bool
+	statusNotifyWG             sync.WaitGroup
 }
 
 type IPPool struct {
@@ -355,10 +381,10 @@ func New(cfg *config.Config, logger *slog.Logger, db store.Store, opts ...Option
 	}
 
 	// Use an mTLS client when cert/key are configured so the SMF can call peer NF
-	// SBI servers that require client certificates (e.g. the AMF namf-comm server
-	// for N1N2MessageTransfer). Falls back to TLS-only, then H2C. Presenting a
-	// client cert to a peer that does not request one is harmless.
-	// Ref: TS 29.500 §4.4.1, TS 33.501 §13.
+	// SBI servers, which require client certificates (e.g. the AMF namf-comm
+	// server for N1N2MessageTransfer). Without the three TLS files it falls back
+	// to TLS-only, then H2C (dev/test).
+	// Ref: TS 29.500 §5.1, §6.7.2, TS 33.501 §13.
 	var httpClient *http.Client
 	var err error
 	if cfg.SBI.TLS.CertFile != "" && cfg.SBI.TLS.KeyFile != "" && cfg.SBI.TLS.CAFile != "" {
@@ -406,18 +432,23 @@ func New(cfg *config.Config, logger *slog.Logger, db store.Store, opts ...Option
 		recoveryTS:        time.Now().UTC().Truncate(time.Second),
 		pfcpTimers:        pfcpTimersFromConfig(cfg.N4),
 		assocKick:         make(chan struct{}, 1),
-		firstAssoc:        make(chan struct{}),
 		orphanRelease:     defaultOrphanReleaseConfig(),
 		assocGateTimeout:  defaultAssocGateTimeout,
 		recoverCh:         make(chan struct{}, 1),
 		shutdownDone:      make(chan struct{}),
 		nsmfCat:           nsmfPDUSessionCatalog,
 		namfCat:           namfCommunicationCatalog,
+
+		statusNotifyMaxAttempts:    smStatusNotifyMaxAttempts,
+		statusNotifyAttemptTimeout: smStatusNotifyAttemptTimeout,
+		statusNotifyBackoff:        smStatusNotifyBackoff,
 	}
+	s.statusNotifyCtx, s.statusNotifyCancel = context.WithCancel(context.Background())
 	for _, o := range opts {
 		o(s)
 	}
 	s.assoc.state = assocSetupPending
+	s.assoc.ready = make(chan struct{})
 	s.n1n2Push = s.pushN1N2Message
 	if db != nil {
 		if err := s.loadFromStore(context.Background()); err != nil {
@@ -428,6 +459,8 @@ func New(cfg *config.Config, logger *slog.Logger, db store.Store, opts ...Option
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /nsmf-pdusession/v1/sm-contexts", s.handleCreateSMContext)
 	mux.HandleFunc("POST /nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify", s.handleUpdateSMContext)
+	mux.HandleFunc("POST /nsmf-pdusession/v1/sm-contexts/{smContextRef}/release", s.handleReleaseSMContext)
+	// Deprecated alias of the release custom operation, kept for one release.
 	mux.HandleFunc("DELETE /nsmf-pdusession/v1/sm-contexts/{smContextRef}", s.handleDeleteSMContext)
 	// Home-routed roaming, H-SMF role (ROAM-002): Nsmf_PDUSession Create / Release on the
 	// PDU sessions collection. Ref: TS 29.502 §5.2.2.7, §5.2.2.9; TS 23.502 §4.3.2.2.2.
@@ -447,9 +480,10 @@ func New(cfg *config.Config, logger *slog.Logger, db store.Store, opts ...Option
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	var tlsCfg *tls.Config
-	if cfg.SBI.TLS.CertFile != "" && cfg.SBI.TLS.KeyFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if cfg.SBI.TLS.CertFile != "" || cfg.SBI.TLS.KeyFile != "" {
 		var err error
-		tlsCfg, err = loadTLSConfig(cfg.SBI.TLS.CertFile, cfg.SBI.TLS.KeyFile)
+		tlsCfg, err = loadTLSConfig(cfg.SBI.TLS.CertFile, cfg.SBI.TLS.KeyFile, cfg.SBI.TLS.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("load TLS config: %w", err)
 		}
@@ -540,7 +574,7 @@ func (s *Server) cleanupAllSessions(ctx context.Context) {
 		// A session N4Stale (UPF restarted, SEID unknown to the new UPF) gets no
 		// PFCP deletion. Ref: TS 23.527 §4.3, TS 29.244 §7.5.6.
 		s.sessionMu.Lock()
-		n4Stale := sess.N4Stale
+		n4Stale := sess.N4Stale || sess.n4Held
 		hrVSMF := sess.HR != nil && sess.HR.Role == HRRoleVSMF
 		s.sessionMu.Unlock()
 		if hrVSMF {
@@ -645,6 +679,7 @@ func (s *Server) Start(ctx context.Context) error {
 		case <-hrDone:
 		case <-shutCtx.Done():
 		}
+		s.stopStatusNotify(shutCtx)
 		_ = s.httpSrv.Shutdown(shutCtx)
 	}()
 	var err error
@@ -686,10 +721,23 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Info("Nsmf_PDUSession_CreateSMContext received")
+	// smContextStatusUri is checked before any side effect (association gate, stale-session release,
+	// allocation). Absent: no status notification for this context. Ref: TS 29.502 §6.1.6.2.2.
+	var statusURI string
+	if raw, present := req["smContextStatusUri"]; present {
+		uri, cause, err := validateSMContextStatusURI(raw)
+		if err != nil {
+			log.Warn("Nsmf_PDUSession_CreateSMContext rejected", "result", "REJECT", "cause", cause,
+				"error", err, "spec_ref", "TS 29.502 §6.1.6.2.2")
+			problemWithParams(w, http.StatusBadRequest, cause, "invalid smContextStatusUri",
+				[]map[string]string{{"param": paramSMContextStatusURI}})
+			return
+		}
+		statusURI = uri
+	}
 	if !s.passAssociationGate(r.Context(), log, w, req, corrID) {
 		return
 	}
-	s.warnIfNotAssociated(r.Context(), corrID)
 
 	// Extract request fields
 	supi, _ := req["supi"].(string)
@@ -750,43 +798,63 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 		attribute.String("snssai_sd", slice.SD),
 	)
 
+	// Home-routed roaming (ROAM-002): hSmfUri makes this SMF the V-SMF. The branch is taken
+	// before any local allocation, UDM or PCF access; without hSmfUri nothing below changes.
+	// Ref: TS 29.502 Table 6.1.6.2.2-1 (hSmfUri), TS 23.502 §4.3.2.2.2 step 3a.
+	if hSmfURI, _ := req["hSmfUri"].(string); hSmfURI != "" {
+		// A new establishment for an existing PDU Session ID replaces the old SM
+		// context before any new resource is allocated (TS 23.502 §4.3.2.2.1 step 1).
+		// Establishments for the same SUPI+PSI are serialised so that concurrent
+		// requests cannot both pass the stale check before either is stored.
+		unlockEst := s.lockEstablishment(supi, uint8(pduSessionID))
+		defer unlockEst()
+		s.releaseStaleSessions(r.Context(), log, supi, uint8(pduSessionID), statusURI, corrID)
+		s.handleVSMFCreateSMContext(w, r, &vsmfCreateIn{
+			req: req, hSmfURI: hSmfURI, supi: supi, dnn: dnn, psi: uint8(pduSessionID), pti: pti,
+			slice: slice, pduReq: pduReq, n1SmMsg: n1SmMsg, corrID: corrID,
+			negotiated: negotiated, sfAnswer: sfAnswer, statusURI: statusURI,
+		})
+		return
+	}
+
+	// DNN authorization (SMF-015), before any resource is spent (IP, PCF, PFCP, secondary auth) and
+	// before the stale-session release below: a rejected request must not tear down the UE's existing
+	// session on this PSI.
+	// (a) The DNN must be configured on this SMF (case-insensitive NI match, Operator Identifier
+	// stripped); there is no fallback to another pool. Session.DNN keeps the UE-supplied string,
+	// poolDNN (the configured name) is only used to look up pools.
+	// Ref: TS 24.501 §6.4.1.4.1 (#27), TS 23.502 §4.3.2.2.1 step 4, TS 23.003 §9.1.
+	dnnNI := stripDNNOperatorID(dnn)
+	dnnPool, poolDNN := s.poolForDNN(dnnNI)
+	if dnnPool == nil {
+		s.rejectDNN(logging.WithCorrelationID(r.Context(), corrID), w,
+			dnnReject(causeDNNNotSupported, fmt.Sprintf("DNN %q not served by this SMF", dnnNI)),
+			supi, dnn, dnnNI, slice, uint8(pduSessionID), pti, unknownDNNLabel)
+		return
+	}
+	// (b) The DNN must be subscribed (UDM sm-data; fail-open when the UDM is unavailable). The
+	// returned QoS is reported to the PCF as subsDefQos/subsSessAmbr, and used directly when the
+	// PCF is unavailable. Ref: TS 23.502 §4.3.2.2.1 step 4, TS 29.503 §5.2.2.2.
+	subQoS, denied := s.authorizeDNNSubscription(logging.WithCorrelationID(r.Context(), corrID), supi, dnn, dnnNI, slice)
+	if denied {
+		s.rejectDNN(logging.WithCorrelationID(r.Context(), corrID), w,
+			dnnReject(causeDNNDenied, fmt.Sprintf("DNN %q not subscribed", dnnNI)),
+			supi, dnn, dnnNI, slice, uint8(pduSessionID), pti, poolDNN)
+		return
+	}
+
 	// A new establishment for an existing PDU Session ID replaces the old SM
 	// context before any new resource is allocated (TS 23.502 §4.3.2.2.1 step 1).
 	// Establishments for the same SUPI+PSI are serialised so that concurrent
 	// requests cannot both pass the stale check before either is stored.
 	unlockEst := s.lockEstablishment(supi, uint8(pduSessionID))
 	defer unlockEst()
-	s.releaseStaleSessions(r.Context(), log, supi, uint8(pduSessionID))
-
-	// Home-routed roaming (ROAM-002): hSmfUri makes this SMF the V-SMF. The branch is taken
-	// before any local allocation, UDM or PCF access; without hSmfUri nothing below changes.
-	// Ref: TS 29.502 Table 6.1.6.2.2-1 (hSmfUri), TS 23.502 §4.3.2.2.2 step 3a.
-	if hSmfURI, _ := req["hSmfUri"].(string); hSmfURI != "" {
-		s.handleVSMFCreateSMContext(w, r, &vsmfCreateIn{
-			req: req, hSmfURI: hSmfURI, supi: supi, dnn: dnn, psi: uint8(pduSessionID), pti: pti,
-			slice: slice, pduReq: pduReq, n1SmMsg: n1SmMsg, corrID: corrID,
-			negotiated: negotiated, sfAnswer: sfAnswer,
-		})
-		return
-	}
-
-	// Allocate UE IP from the DNN-specific pool (TS 23.501 §5.6.5).
-	// Fall back to "internet" pool when the requested DNN is not explicitly configured.
-	dnnPool := s.ipPools[dnn]
-	if dnnPool == nil {
-		dnnPool = s.ipPools["internet"]
-	}
-	if dnnPool == nil {
-		log.Error("no IP pool for DNN", "dnn", dnn)
-		problem(w, http.StatusUnprocessableEntity, "DNN_NOT_SERVED",
-			fmt.Sprintf("DNN %q not served by this SMF", dnn))
-		return
-	}
+	s.releaseStaleSessions(r.Context(), log, supi, uint8(pduSessionID), statusURI, corrID)
 
 	// Resolve the granted PDU session type from the UE request + the DNN's IPv6
 	// capability, then allocate the required address family/families.
 	// Ref: TS 23.501 §5.8.2.2, TS 24.501 §9.11.4.11.
-	v6Pool := s.ipv6Pools[dnn]
+	v6Pool := s.ipv6Pools[poolDNN]
 	grantedType := selectPDUSessionType(requestedType, v6Pool != nil)
 
 	var ip net.IP // IPv4 (nil for an IPv6-only session)
@@ -832,7 +900,7 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 	// The address material already allocated above is reserved for this
 	// session and released on rejection. A DNN without secondary_auth falls
 	// straight through to the unchanged flow below (no regression).
-	if s.secondaryAuthRequired(dnn) {
+	if s.secondaryAuthRequired(poolDNN) {
 		pending := &pendingSecondaryAuth{
 			SmContextRef:   smContextRef,
 			SUPI:           supi,
@@ -849,6 +917,10 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 			ULTEID:         ulTEID,
 			SEID:           seid,
 			Features:       negotiated,
+			PoolDNN:        poolDNN,
+			SubQoS:         subQoS,
+
+			SMContextStatusURI: statusURI,
 		}
 		s.startSecondaryAuth(r.Context(), pending)
 
@@ -874,11 +946,6 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(pendingResp)
 		return
 	}
-
-	// Fetch the subscribed default QoS from UDM over N10 first; it is reported
-	// to the PCF as subsDefQos/subsSessAmbr, and used directly when the PCF is
-	// unavailable. Ref: TS 23.502 §4.3.2.2.1 step 4 (SM subscription retrieval).
-	subQoS := s.fetchSubscribedQoS(r.Context(), supi, dnn, slice)
 
 	// Create SM Policy association with PCF — QoS parameters must be known
 	// before encoding N1SM/N2SM. The PCF-authorized values take precedence over
@@ -955,13 +1022,28 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 		PDUSessionType: grantedType,
 		UEIPv6Prefix:   v6PrefixStr,
 		Features:       negotiated,
+
+		SMContextStatusURI: statusURI,
 	}
 	if pduReq != nil {
 		sess.Capability5GSM = pduReq.Capability5GSM
 	}
-	s.sessionMu.Lock()
-	s.sessions[smContextRef] = sess
-	s.sessionMu.Unlock()
+	// The association may have been lost since the gate: wait again, and on
+	// reject give back what this request allocated.
+	for !s.storeSessionIfAssociated(smContextRef, sess) {
+		if s.passAssociationGate(r.Context(), log, w, req, corrID) {
+			continue
+		}
+		if ip != nil {
+			dnnPool.Release(ip)
+		}
+		if v6Prefix != nil {
+			v6Pool.Release(v6Prefix)
+		}
+		s.deleteSMPolicy(logging.WithCorrelationID(context.WithoutCancel(r.Context()), corrID), smPolicyID)
+		metrics.PDUSessionTotal.WithLabelValues("SMF", dnn, "FAILURE").Inc()
+		return
+	}
 	s.persistSession(r.Context(), smContextRef, sess)
 	metrics.PDUSessionTotal.WithLabelValues("SMF", dnn, "OK").Inc()
 	metrics.PDUSessionsActive.WithLabelValues("SMF", dnn).Inc()
@@ -1033,8 +1115,8 @@ func (s *Server) handleCreateSMContext(w http.ResponseWriter, r *http.Request) {
 //  1. N2SM response from gNB (PDU session resource setup): activates DL GTP-U forwarding in UPF.
 //  2. AN release notification (upCnxState=DEACTIVATED): deactivates DL forwarding in UPF.
 //  3. Xn path switch (n2SmInfoType=PATH_SWITCH_REQ): updates DL GTP-U to target gNB endpoint.
-//  4. N2 handover (hoState PREPARING / COMPLETED, n2SmInfoType HANDOVER_REQ_ACK /
-//     HANDOVER_RES_ALLOC_FAIL): PREPARING / REQ_ACK / RES_ALLOC_FAIL are SBI + in-memory only;
+//  4. N2 handover (hoState PREPARING / COMPLETED / CANCELLED, n2SmInfoType HANDOVER_REQ_ACK /
+//     HANDOVER_RES_ALLOC_FAIL): PREPARING / REQ_ACK / RES_ALLOC_FAIL / CANCELLED are SBI + in-memory only;
 //     COMPLETED switches the UPF DL FAR synchronously (pfcp_ho.go) before answering.
 //
 // Ref: TS 29.502 §5.2.2.3.2 (UP activation), §5.2.2.3.3 (Xn handover), §5.2.2.3.4 (N2 handover),
@@ -1074,6 +1156,9 @@ func (s *Server) handleUpdateSMContext(w http.ResponseWriter, r *http.Request) {
 		return
 	case hoState == hoStateCompleted:
 		s.handleHandoverComplete(r.Context(), w, hoLog, smContextRef)
+		return
+	case hoState == hoStateCancelled:
+		s.handleHandoverCancel(w, hoLog, smContextRef, body)
 		return
 	case n2SmInfoType == n2SmInfoTypeHandoverResAllocFail:
 		s.handleHandoverResAllocFail(w, hoLog, smContextRef, body)
@@ -1484,6 +1569,9 @@ const (
 	hoStatePreparing = "PREPARING"
 	hoStatePrepared  = "PREPARED"
 	hoStateCompleted = "COMPLETED"
+	// hoStateCancelled: the AMF aborts the handover (request and response value only;
+	// the stored HOState becomes NONE, TS 29.502 §5.2.2.3.4.4).
+	hoStateCancelled = "CANCELLED"
 	// hoStateNone: no handover in progress / handover preparation failed or was cancelled
 	// (the SMF-side value after HANDOVER_RES_ALLOC_FAIL, TS 29.502 §5.2.2.3.4).
 	hoStateNone = "NONE"
@@ -1634,6 +1722,7 @@ func (s *Server) handleHandoverReqAck(w http.ResponseWriter, log *slog.Logger, s
 		log.Error("N2 HO: decode HandoverRequestAcknowledgeTransfer failed", "direction", "IN",
 			"supi", sess.SUPI, "pdu_session_id", sess.PDUSessionID, "result", "REJECT", "error", err,
 			"spec_ref", "TS 23.502 §4.9.1.3.2 step 10")
+		s.resetRejectedHandover(sess)
 		smContextUpdateError(w, http.StatusUnprocessableEntity, "SYSTEM_FAILURE", err.Error(),
 			handoverPrepFailTransfer(ngapType.CausePresentProtocol, ngapType.CauseProtocolPresentSemanticError),
 			n2SmInfoTypeHandoverPrepFail)
@@ -1650,6 +1739,7 @@ func (s *Server) handleHandoverReqAck(w http.ResponseWriter, log *slog.Logger, s
 		log.Error("N2 HO: encode HandoverCommandTransfer failed", "direction", "OUT", "result", "FAILURE",
 			"supi", sess.SUPI, "pdu_session_id", sess.PDUSessionID, "error", err,
 			"spec_ref", "TS 23.502 §4.9.1.3.2 step 12")
+		s.resetRejectedHandover(sess)
 		smContextUpdateError(w, http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error(),
 			handoverPrepFailTransfer(ngapType.CausePresentRadioNetwork, ngapType.CauseRadioNetworkPresentHoFailureInTarget5GCNgranNodeOrTargetSystem),
 			n2SmInfoTypeHandoverPrepFail)
@@ -1773,32 +1863,6 @@ func decodeHandoverAck(n2SmInfo []byte) (*ngapType.HandoverRequestAcknowledgeTra
 	return &transfer, gnbIP, binary.BigEndian.Uint32(teidBytes), nil
 }
 
-func (s *Server) handleDeleteSMContext(w http.ResponseWriter, r *http.Request) {
-	smContextRef := r.PathValue("smContextRef")
-	corrID := r.Header.Get("X-Correlation-Id")
-	log := s.logger.With("procedure", "SmContextDelete", "smContextRef", smContextRef, "correlation_id", corrID)
-
-	s.sessionMu.Lock()
-	sess := s.sessions[smContextRef]
-	s.sessionMu.Unlock()
-
-	if sess != nil {
-		// Idempotent: a concurrent local release (PFCP node recovery fallback)
-		// may have removed the session already; releaseSessionLocal then no-ops.
-		if s.releaseSessionLocal(r.Context(), smContextRef, sess, true) {
-			log.Info("Nsmf_PDUSession_DeleteSMContext — releasing session",
-				"supi", sess.SUPI, "ueIP", sess.UEIP, "seid", sess.SEID,
-				"spec_ref", "TS 29.502 §5.2.2.4",
-			)
-		}
-	} else {
-		s.deleteSession(r.Context(), smContextRef)
-		log.Warn("Nsmf_PDUSession_DeleteSMContext — session not found")
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
 // releaseSessionLocal frees every SMF-side resource of a PDU session: UE IPv4
 // address and IPv6 prefix, the session table and store entries, the active-session
 // gauge and the SM policy association. When sendN4 is true and the session is not
@@ -1813,21 +1877,29 @@ func (s *Server) releaseSessionLocal(ctx context.Context, ref string, sess *Sess
 		s.sessionMu.Unlock()
 		return false
 	}
-	pool := s.ipPools[sess.DNN]
+	pool, poolDNN := s.poolForDNN(stripDNNOperatorID(sess.DNN))
 	if pool == nil {
-		pool = s.ipPools["internet"]
+		// No session created after SMF-015 can lack a pool (unknown DNNs are rejected at
+		// establishment). Sessions are not restored from the store today (loadFromStore purges
+		// them), so there is no restored-session marker; this internet fallback only covers a
+		// session persisted before this fix whose DNN pool no longer exists.
+		logging.NewProcedureLogger(ctx, s.logger, "PduSessionRelease").Warn("release: session DNN has no pool, falling back to the internet pool",
+			"interface", "Nsmf", "direction", "IN", "result", "FAILURE", "supi", sess.SUPI, "dnn", sess.DNN,
+			"spec_ref", "TS 23.501 §5.8.2.2")
+		pool, poolDNN = s.ipPools["internet"], ""
 	}
 	if pool != nil && sess.UEIP != nil {
 		pool.Release(sess.UEIP)
 	}
-	if v6pool := s.ipv6Pools[sess.DNN]; v6pool != nil && sess.UEIPv6Prefix != "" {
+	if v6pool := s.ipv6Pools[poolDNN]; v6pool != nil && sess.UEIPv6Prefix != "" {
 		if _, prefix, perr := net.ParseCIDR(sess.UEIPv6Prefix); perr == nil {
 			v6pool.Release(prefix)
 		}
 	}
 	delete(s.sessions, ref)
+	s.updateHeldGaugeLocked()
 	s.clearDLPagingLocked(sess) // stop the DLDR guard timer, drop pending
-	n4Stale := sess.N4Stale
+	n4Stale := sess.N4Stale || sess.n4Held
 	// A UE-initiated home-routed release still running owns the legs: the DELETE is deferred to it
 	// (hr_vsmf.go runVSMFUERelease); otherwise vsmfReleaseHome retries only the legs not yet done.
 	// Only a caller that asked for N4 (sendN4) defers: a local-only delete sends nothing.
@@ -1870,10 +1942,33 @@ func (s *Server) lockEstablishment(supi string, psi uint8) func() {
 // PDU Session ID before a new one is created: IP/prefix freed, SM policy
 // association deleted and PFCP Session Deletion sent for the old SEID. This
 // happens e.g. after a UE restart, when the AMF never released the old context.
-// Ref: TS 23.502 §4.3.2.2.1 step 1, TS 24.501 §6.4.1.2.
-func (s *Server) releaseStaleSessions(ctx context.Context, log *slog.Logger, supi string, psi uint8) {
+// The old smContextStatusUri is notified unless the new request carries the same one.
+// Contexts still waiting for secondary authentication are released the same way, without any N1 reject.
+// The caller holds the establishment lock of (supi, psi).
+// Ref: TS 23.502 §4.3.2.2.1 step 1, TS 24.501 §6.4.1.2, TS 29.502 §5.2.2.2.1.
+func (s *Server) releaseStaleSessions(ctx context.Context, log *slog.Logger, supi string, psi uint8,
+	newStatusURI, corrID string) {
 	if supi == "" || psi == 0 {
 		return
+	}
+	for _, p := range s.pendingAuthFor(supi, psi) {
+		if !s.deletePendingAuth(p.SmContextRef) {
+			continue // rejected meanwhile: that path frees and notifies
+		}
+		s.freePendingAuthAddresses(p)
+		metrics.ProcedureTotal.WithLabelValues("SMF", "SecondaryAuthentication", "FAILURE").Inc()
+		log.Info("replacing SM context pending secondary authentication for same PDU session ID",
+			"supi", supi, "pdu_session_id", psi, "smContextRef", p.SmContextRef,
+			"seid", p.SEID, "ueIP", p.IPv4, "result", "OK",
+			"spec_ref", "TS 29.502 §5.2.2.2.1")
+		if p.SMContextStatusURI == "" {
+			s.logNoStatusURI(p.SmContextRef, corrID)
+		} else if p.SMContextStatusURI != newStatusURI {
+			s.startStatusNotify(smStatusNotice{
+				uri: p.SMContextStatusURI, ref: p.SmContextRef, supi: supi, psi: psi,
+				cause: causeRelDueToDuplicateSessionID, trigger: notifyTriggerDuplicateSession, corrID: corrID,
+			})
+		}
 	}
 	type stale struct {
 		ref  string
@@ -1893,6 +1988,10 @@ func (s *Server) releaseStaleSessions(ctx context.Context, log *slog.Logger, sup
 				"supi", supi, "pdu_session_id", psi, "smContextRef", o.ref,
 				"seid", o.sess.SEID, "ueIP", o.sess.UEIP, "result", "OK",
 				"spec_ref", "TS 23.502 §4.3.2.2.1 step 1")
+			if o.sess.SMContextStatusURI != newStatusURI {
+				s.notifySessionReleased(o.ref, o.sess, causeRelDueToDuplicateSessionID,
+					notifyTriggerDuplicateSession, corrID)
+			}
 		}
 	}
 }
@@ -2552,16 +2651,30 @@ func buildQosFlowLevelQosParameters(fiveQI, ambrULBps, ambrDLBps int64) ngapType
 	return params
 }
 
-func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+// loadTLSConfig builds the SBI server TLS configuration: mutual TLS (SBA is
+// always mTLS) - every client must present a certificate signed by caFile
+// (sbi.tls.ca_file). NextProtos is set here, before http2.ConfigureServer runs
+// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
+func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("cert/key not configured")
+		return nil, errors.New("smf: server: cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("smf: server: load TLS cert: %w", err)
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("smf: server: load CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("smf: server: load CA: no PEM certificate in %q", caFile)
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
 		KeyLogWriter: sbi.OpenKeyLogWriter(),
@@ -2687,6 +2800,10 @@ func buildSessionAMBRUpdateQER(ulKbps, dlKbps uint64) *pfcpie.IE {
 // back to the SMF's persistent PFCP receiver — see pfcp_report.go.
 // Ref: TS 29.244 §6.3.2
 func (s *Server) sendPFCPSessionEstablishment(ctx context.Context, sess *Session) {
+	// The UPF may have failed since the session was stored: it is RELEASING now.
+	if s.skipN4ForReleasing(sess, "SessionEstablishment") {
+		return
+	}
 	ambrULKbps, ambrDLKbps := sessionAMBRKbps(sess)
 	upfAddr, err := net.ResolveUDPAddr("udp", s.cfg.Peers.UPF)
 	if err != nil {

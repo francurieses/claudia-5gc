@@ -36,7 +36,7 @@ const hrReleaseFallbackResult = "FALLBACK"
 // releaseHomeRouted forwards the UE's PDU SESSION RELEASE REQUEST to the V-SMF
 // (Nsmf_PDUSession_UpdateSMContext), relays the V-SMF's Release Command to the
 // UE and arms the shared completion mechanism (Release Complete or T3592
-// guard -> DeleteSMContext). It returns false, having sent nothing to the UE,
+// guard -> ReleaseSMContext). It returns false, having sent nothing to the UE,
 // when the caller must fall back to the AMF-built release.
 func (h *Handler) releaseHomeRouted(ctx context.Context, ue *amfctx.UEContext, psi, pti uint8, smRef string, n1SmMsg []byte) bool {
 	log := h.logger.With(
@@ -98,12 +98,12 @@ func (h *Handler) releaseHomeRouted(ctx context.Context, ue *amfctx.UEContext, p
 		// The command may be on the wire: do not release a second time.
 		log.Error("SendPDUSessionResourceReleaseCommand failed", "error", sendErr,
 			"interface", "N2", "direction", "OUT", "spec_ref", "TS 38.413 §8.2.2", "result", "FAILURE")
-		h.armReleaseGuard(ctx, ue, psi, smRef, log)
+		h.armReleaseGuard(ctx, ue, psi, smRef, 0, log)
 		return true
 	}
 
 	// Step 7: the SM context is deleted after Release Complete or the T3592 guard.
-	h.armReleaseGuard(ctx, ue, psi, smRef, log)
+	h.armReleaseGuard(ctx, ue, psi, smRef, 0, log)
 	log.Info("PDU Session Release Command (from V-SMF) sent",
 		"interface", "N2", "direction", "OUT",
 		"spec_ref", "TS 38.413 §8.2.2; TS 23.502 §4.3.4.3", "result", "OK")

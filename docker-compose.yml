@@ -121,7 +121,7 @@ services:
       obs-net: {}
     ports:
       - "8000:8000"   # SBI HTTPS
-      - "9100:9100"   # Prometheus metrics
+      - "127.0.0.1:9100:9100"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -166,8 +166,8 @@ services:
     ports:
       - "38412:38412/sctp"   # N2 NGAP/SCTP (TS 38.412)
       - "8001:8001"     # SBI
-      - "9002:9002"     # Management API (NW-initiated ops + UCU push)
-      - "9101:9101"     # Prometheus
+      - "127.0.0.1:9002:9002"     # Management API (NW-initiated ops + UCU push)
+      - "127.0.0.1:9101:9101"     # Prometheus
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -192,6 +192,8 @@ services:
       # delivers no UE policy container when false). See `make ueransim-ursp` /
       # `make ueransim-no-ursp`.
       URSP_ENABLED: "${URSP_ENABLED:-}"
+      # Dev only: serve GET /amf/v1/ue-contexts/{supi}/nas-keys on :9002 (off by default).
+      AMF_EXPOSE_NAS_KEYS: "${AMF_EXPOSE_NAS_KEYS:-}"
       # Operator name pushed to every UE in a Configuration Update Command
       # after Registration Complete (TS 24.501 §8.2.19, IEIs 0x43 / 0x45).
       # Empty (default) = use operator.network_full_name / network_short_name from
@@ -234,7 +236,7 @@ services:
       obs-net: {}
     ports:
       - "8002:8002"
-      - "9102:9102"     # Prometheus
+      - "127.0.0.1:9102:9102"     # Prometheus
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -286,7 +288,7 @@ services:
       obs-net: {}
     ports:
       - "8003:8003"
-      - "9103:9103"     # Prometheus
+      - "127.0.0.1:9103:9103"     # Prometheus
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -333,7 +335,7 @@ services:
       obs-net: {}
     ports:
       - "8005:8005"
-      - "9104:9104"     # Prometheus
+      - "127.0.0.1:9104:9104"     # Prometheus
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -383,7 +385,7 @@ services:
       obs-net: {}
     ports:
       - "8004:8004"   # SBI Nsmf_PDUSession
-      - "9105:9105"   # Prometheus metrics
+      - "127.0.0.1:9105:9105"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -439,7 +441,7 @@ services:
       obs-net: {}
     ports:
       - "8006:8006"   # SBI Npcf_SMPolicyControl
-      - "9106:9106"   # Prometheus metrics
+      - "127.0.0.1:9106:9106"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -495,7 +497,7 @@ services:
     ports:
       - "8805:8805/udp"   # N4 PFCP
       - "2152:2152/udp"   # N3 GTP-U
-      - "9107:9107"       # Prometheus metrics
+      - "127.0.0.1:9107:9107"       # Prometheus metrics
     cap_add: [NET_ADMIN]
     sysctls:
       net.ipv4.ip_forward: "1"
@@ -627,7 +629,7 @@ services:
     ports:
       - "8014:8014"   # SBI HTTPS
       - "8443:8443"   # N32 (mTLS)
-      - "9115:9115"   # Prometheus metrics
+      - "127.0.0.1:9115:9115"   # Prometheus metrics
     volumes:
       - ./pcaps/sepp-keys:/keylog
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -671,7 +673,7 @@ services:
     ports:
       - "8114:8014"   # SBI HTTPS
       - "8543:8443"   # N32 (mTLS)
-      - "9215:9115"   # Prometheus metrics
+      - "127.0.0.1:9215:9115"   # Prometheus metrics
     volumes:
       - ./pcaps/sepp-keys:/keylog
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -711,7 +713,7 @@ services:
       obs-net: {}
     ports:
       - "8100:8000"   # SBI HTTPS
-      - "9200:9100"   # Prometheus metrics
+      - "127.0.0.1:9200:9100"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1028,7 +1030,7 @@ services:
       obs-net: {}
     ports:
       - "8007:8007"   # SBI Nnssf_NSSelection
-      - "9109:9109"   # Prometheus metrics
+      - "127.0.0.1:9109:9109"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1073,7 +1075,7 @@ services:
       obs-net: {}
     ports:
       - "8009:8009"   # SBI Nsmsf_SMService
-      - "9110:9110"   # Prometheus metrics
+      - "127.0.0.1:9110:9110"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1118,7 +1120,7 @@ services:
       obs-net: {}
     ports:
       - "8010:8010"   # SBI Nbsf_Management
-      - "9111:9111"   # Prometheus metrics
+      - "127.0.0.1:9111:9111"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1163,7 +1165,7 @@ services:
       obs-net: {}
     ports:
       - "8011:8011"   # SBI Nnef_AFSessionWithQoS
-      - "9112:9112"   # Prometheus metrics
+      - "127.0.0.1:9112:9112"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1212,7 +1214,7 @@ services:
       obs-net: {}
     ports:
       - "8012:8012"   # SBI Nlmf_Location
-      - "9113:9113"   # Prometheus metrics
+      - "127.0.0.1:9113:9113"   # Prometheus metrics
     volumes:
       - ./config/operator.yaml:/etc/5gc/operator.yaml:ro
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
@@ -1271,7 +1273,7 @@ services:
     profiles: [observability]
     container_name: loki
     networks: [obs-net]
-    ports: ["3100:3100"]
+    ports: ["127.0.0.1:3100:3100"]
     volumes:
       - ./observability/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
       - loki-data:/loki
@@ -1294,7 +1296,7 @@ services:
     profiles: [observability]
     container_name: prometheus
     networks: [obs-net, sbi-net]
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -1307,7 +1309,7 @@ services:
     profiles: [observability]
     container_name: grafana
     networks: [obs-net]
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -1324,9 +1326,9 @@ services:
     container_name: jaeger
     networks: [obs-net, sbi-net]
     ports:
-      - "16686:16686"   # UI
-      - "4318:4318"     # OTLP HTTP
-      - "4317:4317"     # OTLP gRPC
+      - "127.0.0.1:16686:16686"   # UI
+      - "127.0.0.1:4318:4318"     # OTLP HTTP
+      - "127.0.0.1:4317:4317"     # OTLP gRPC
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
 
@@ -1348,7 +1350,7 @@ services:
       POSTGRES_DB: 5gc
     volumes:
       - postgres-data:/var/lib/postgresql/data
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U 5gc -d 5gc"]
       interval: 5s
@@ -1366,7 +1368,7 @@ services:
     networks: [sbi-net]
     volumes:
       - redis-data:/data
-    ports: ["6379:6379"]
+    ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -1390,7 +1392,7 @@ services:
       sbi-net: {}
       obs-net: {}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./nf:/app/nf-configs
@@ -1447,7 +1449,7 @@ services:
       sbi-net: {}   # reach NRF (SBI) and AMF management API
       obs-net: {}   # reach Jaeger and Prometheus query APIs
     ports:
-      - "9300:9300" # SSE transport
+      - "127.0.0.1:9300:9300" # SSE transport
     volumes:
       - ./pki/ca.crt:/etc/5gc/pki/ca.crt:ro
       - ./pki/mcp.crt:/etc/5gc/pki/mcp.crt:ro

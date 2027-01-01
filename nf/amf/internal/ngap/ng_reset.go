@@ -288,6 +288,10 @@ func (s *Server) releaseForNGReset(ctx context.Context, gnb *GNBContext, req *NG
 		}
 	}
 
+	// Handovers towards this gNB are aborted first: the UE is still served by the source
+	// and must not be collected below.
+	s.abortN2OnTargetReset(gnb, req)
+
 	gnb.mu.Lock()
 	if req.ResetAll {
 		for ran, ue := range gnb.UEs {
@@ -343,7 +347,7 @@ func (s *Server) releaseForNGReset(ctx context.Context, gnb *GNBContext, req *NG
 	for _, t := range targets {
 		affected = append(affected, t.ue)
 	}
-	s.abortPendingN2HOForReset(gnb, req, affected)
+	s.abortN2OnSourceReset(gnb, req.ResetAll, affected)
 
 	log := logging.NewProcedureLogger(ctx, s.logger, procNGReset).With("interface", "N2")
 	for _, t := range targets {
@@ -361,6 +365,9 @@ func (s *Server) releaseForNGReset(ctx context.Context, gnb *GNBContext, req *NG
 		}
 		supi := ue.SUPI
 		ue.Unlock()
+		// The association is gone: no release or modification is awaited on it.
+		ue.ClearN2Release()
+		s.dropUEContextModification(ue)
 
 		log.Info("UE-associated logical NG-connection released by NG Reset — UE is CM-IDLE",
 			"direction", "IN", "message_type", "NGReset", "spec_ref", refNGResetRecv,
@@ -379,43 +386,12 @@ func (s *Server) releaseForNGReset(ctx context.Context, gnb *GNBContext, req *NG
 		gnb.IdleUEs[t.ran] = ue
 		gnb.mu.Unlock()
 		s.StartMobileReachableTimer(ue)
+		if f := ue.TakeN2ReleasedHook(); f != nil {
+			ue.EnqueueSerial(f)
+		}
 		keep = append(keep, ue)
 	}
 	return keep, unknown
-}
-
-// abortPendingN2HOForReset aborts the N2 handovers of the released UEs (source side) and,
-// for a reset of the target gNB, the prepared handovers towards it: the UE stays on its
-// source association. Ref: TS 38.413 §8.7.4.2.2 (other procedures on the associations
-// are aborted).
-func (s *Server) abortPendingN2HOForReset(gnb *GNBContext, req *NGResetMsg, ues []*amfctx.UEContext) {
-	s.pendingN2HOMu.Lock()
-	defer s.pendingN2HOMu.Unlock()
-	for _, ue := range ues {
-		ue.Lock()
-		id := ue.AMFUENGAPId
-		ue.Unlock()
-		delete(s.pendingN2HO, id)
-	}
-	for id, st := range s.pendingN2HO {
-		if st.targetGNB != gnb {
-			continue
-		}
-		if req.ResetAll {
-			delete(s.pendingN2HO, id)
-			continue
-		}
-		for _, it := range req.Items {
-			// The target association is identified by AMF and target RAN UE NGAP ID; an
-			// item carrying only one of them matches on that one.
-			amfOK := it.AMF == nil || *it.AMF == id
-			ranOK := it.RAN == nil || *it.RAN == st.targetRANUENGAPId
-			if (it.AMF != nil || it.RAN != nil) && amfOK && ranOK {
-				delete(s.pendingN2HO, id)
-				break
-			}
-		}
-	}
 }
 
 // isReleasedAssociation reports whether (ranID, ue) is a UE-associated logical

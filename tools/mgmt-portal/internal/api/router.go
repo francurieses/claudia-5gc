@@ -51,6 +51,8 @@ type Deps struct {
 	SEPPAdminBase string
 	// Lifecycle overrides Docker for container restarts (tests); nil = Docker.
 	Lifecycle serviceLifecycle
+	// Subscribers overrides Store for the subscriber routes (tests); nil = Store.
+	Subscribers subscriberStore
 }
 
 // NewRouter builds the chi router for the management portal API.

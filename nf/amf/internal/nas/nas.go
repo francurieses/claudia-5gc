@@ -30,9 +30,11 @@ import (
 
 	amfctx "github.com/francurieses/claudia-5gc/nf/amf/internal/context"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/ngap"
+	"github.com/francurieses/claudia-5gc/nf/amf/internal/overload"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/procedures"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/roaming"
 	"github.com/francurieses/claudia-5gc/shared/crypto/kdf"
+	"github.com/francurieses/claudia-5gc/shared/logging"
 	"github.com/francurieses/claudia-5gc/shared/nas"
 	"github.com/francurieses/claudia-5gc/shared/observability/metrics"
 	"github.com/francurieses/claudia-5gc/shared/sbi/features"
@@ -94,6 +96,8 @@ type Handler struct {
 	// Ref: TS 24.501 §8.2.19, §9.11.3.35, §9.11.3.36
 	networkFullName  string
 	networkShortName string
+	// overload is nil when AMF overload control is off (overload.go).
+	overload *overload.Controller
 
 	// pendingLPP holds one pending LPPResult channel per AMF-UE-NGAP-ID.
 	// Inserted by SendDownlinkLPP; resolved (and deleted) by handleULLPP when
@@ -115,6 +119,10 @@ type Handler struct {
 	// Ref: TS 23.502 §4.3.4.3 steps 5-8.
 	pendingRelease sync.Map // map[string]*pendingReleaseState
 
+	// releaseSBICause holds the Nsmf Cause of releases whose 5GSM cause does not
+	// determine it (removed slice), keyed like pendingRelease.
+	releaseSBICause sync.Map // map[string]sliceReleaseCause
+
 	// Supervision timers T3575 (NSSAA COMMAND, nssaa_timer.go) and T3522 (NW
 	// DEREGISTRATION REQUEST, dereg_timer.go), rel19 only: the timer state lives
 	// on the UEContext; this is only the injectable scheduler (nil =
@@ -122,6 +130,8 @@ type Handler struct {
 	// Ref: TS 24.501 §5.4.7.2.3 a), §5.5.2.3.5 a)
 	timerAfter TimerScheduler
 
+	// uePolicyNotifier relays uplink UE policy containers (nil = only logged).
+	uePolicyNotifier UEPolicyNotifier
 	// pager pages a CM-IDLE UE for a pending #39 PDU session release (SMF-012).
 	pager Pager
 	// pagingGuardOverride / t3592GuardOverride: test seams, 0 = defaults.
@@ -134,8 +144,11 @@ type Handler struct {
 // coming back. Ref: TS 23.502 §4.3.4.3.
 type pendingReleaseState struct {
 	smContextRef string
-	guard        *time.Timer
-	once         sync.Once
+	// cause5GSM is the 5GSM cause of the release (#39 selects the Nsmf Cause
+	// REL_DUE_TO_REACTIVATION); 0 for a UE-initiated release.
+	cause5GSM uint8
+	guard     *time.Timer
+	once      sync.Once
 }
 
 // t3592Guard bounds how long the AMF waits for a PDU Session Release Complete
@@ -184,6 +197,7 @@ func NewHandler(sender Sender, reg *procedures.RegistrationHandler, logger *slog
 // Ref: TS 23.502 §4.2.3.3, TS 23.501 §5.3.2
 func (h *Handler) notifyUEReachable(ue *amfctx.UEContext) {
 	ue.TakePagedPDUSessions()
+	h.DeliverStoredUEPolicy(ue) // sent once the UE is reachable, TS 23.502 §4.2.4.3
 	if h.onUEReachable != nil {
 		h.onUEReachable(ue)
 	}
@@ -218,6 +232,25 @@ func (h *Handler) WithNetworkName(full, short string) {
 	h.networkShortName = short
 }
 
+// N2ReattachNotifier is implemented by senders that must know that a UE proved its
+// identity on a new N2 connection (first integrity verified uplink NAS message on it,
+// the INITIAL UE MESSAGE or a later one such as SECURITY MODE COMPLETE), so that a
+// pending N2 handover of its old connection is aborted. Called on the UE's serial queue.
+// Ref: TS 24.501 §4.4.4.3; TS 38.413 §8.4.1.3
+type N2ReattachNotifier interface {
+	N2UEReattached(ctx context.Context, ue *amfctx.UEContext)
+}
+
+// uplinkCounts returns the uplink NAS COUNTs of the current and of the previous security
+// context (the latter verifies messages while a SECURITY MODE COMMAND is outstanding).
+func uplinkCounts(ue *amfctx.UEContext) [2]uint32 {
+	c := [2]uint32{ue.SecurityCtx.UplinkCount}
+	if prev := ue.PreviousSecurityCtx(); prev != nil {
+		c[1] = prev.UplinkCount
+	}
+	return c
+}
+
 // HandleNASMessage is called by the NGAP layer when a NAS PDU arrives.
 // It decodes the PDU and dispatches to the appropriate procedure handler.
 func (h *Handler) HandleNASMessage(ctx context.Context, ue *amfctx.UEContext, pdu []byte) error {
@@ -226,7 +259,8 @@ func (h *Handler) HandleNASMessage(ctx context.Context, ue *amfctx.UEContext, pd
 	wasProtected := false
 	verified := true
 	ue.Lock()
-	if ue.NASOnNewN2Connection {
+	onNewN2 := ue.NASOnNewN2Connection
+	if onNewN2 {
 		// New N1 signalling connection: the secure exchange starts over.
 		ue.ResetSecureExchange()
 	}
@@ -235,12 +269,23 @@ func (h *Handler) HandleNASMessage(ctx context.Context, ue *amfctx.UEContext, pd
 		sht := nas.SecurityHeaderType(pdu[1] & 0x0F)
 		switch {
 		case sht != nas.SecurityHeaderPlainNAS && ue.SecurityCtx.Active:
+			countBefore := uplinkCounts(ue)
 			out, err := h.unwrapUplink(ue, pdu, sht)
 			switch {
 			case err == nil:
 				pdu = out
 				wasProtected = true
 				ue.MarkSecureExchange() // verified with the current context
+				// The UE is authentically back: the congestion back-off hint of its
+				// CM-IDLE period is used up (TS 24.501 §5.3.7).
+				ue.Lock()
+				ue.OverloadBackoff = 0
+				ue.Unlock()
+				// A COUNT advances only on a matching MAC (also in relaxed mode): the
+				// returning UE is authentic. Runs before any downlink NAS or SMF call.
+				if r, ok := h.sender.(N2ReattachNotifier); ok && uplinkCounts(ue) != countBefore && ue.TakeReattachProof() {
+					r.N2UEReattached(ctx, ue)
+				}
 			case errors.Is(err, ErrNASIntegrity):
 				if !h.admitUnverified(ctx, ue, out, sht, true) {
 					return nil
@@ -304,8 +349,9 @@ func (h *Handler) HandleNASMessage(ctx context.Context, ue *amfctx.UEContext, pd
 	// Ref: TS 24.501 §5.5.1.2.5
 	var rc *procedures.ErrRejectCause
 	if errors.As(err, &rc) {
+		ctx = withRegProcedure(ctx, rc.Procedure)
 		log.WarnContext(ctx, "registration phase failed - REGISTRATION REJECT", "nf", "AMF",
-			"procedure", "InitialRegistration", "interface", "N1", "direction", "IN",
+			"procedure", regProcedureFrom(ctx),
 			"result", "REJECT", "cause", int(rc.Cause),
 			"error", rc.Err, "spec_ref", rc.SpecRef)
 		if rerr := h.rejectRegistration(ctx, ue, rc.Cause, rc.SpecRef, wasProtected); rerr != nil {
@@ -319,6 +365,12 @@ func (h *Handler) HandleNASMessage(ctx context.Context, ue *amfctx.UEContext, pd
 // dispatch routes a decoded NAS message to its handler.
 func (h *Handler) dispatch(ctx context.Context, ue *amfctx.UEContext, msg *nas.Message,
 	pdu []byte, verified bool, log *slog.Logger) error {
+	switch msg.Header.MessageType {
+	case nas.MsgTypeRegistrationRequest, nas.MsgTypeIdentityResponse, nas.MsgTypeAuthenticationResponse,
+		nas.MsgTypeAuthenticationFailure, nas.MsgTypeSecurityModeComplete, nas.MsgTypeSecurityModeReject,
+		nas.MsgTypeRegistrationComplete:
+		defer ue.BeginRegistrationMessage()() // TS 29.518 §5.2.2.3.1.2: registration ongoing
+	}
 	switch msg.Header.MessageType {
 	case nas.MsgTypeRegistrationRequest:
 		return h.handleRegistrationRequest(ctx, ue, msg, pdu, verified)
@@ -362,6 +414,30 @@ func (h *Handler) handleRegistrationRequest(
 		return fmt.Errorf("nas: RegistrationRequest body decode failed")
 	}
 
+	// Served-TAI check before any authentication/UDM work: a registration (initial,
+	// mobility or periodic) from a TAI outside PLMN x served_tacs is rejected with
+	// #15. Emergency registration is not checked. A UE context without a TAI (no
+	// User Location Information received) is not judged.
+	// Ref: TS 24.501 §5.5.1.2.5, §5.5.1.3.5, Annex A; TS 23.501 §5.3.2.3
+	if regReq.RegistrationType != nas.RegistrationTypeEmergency && ue.TAI != (amfctx.TAI{}) &&
+		!h.reg.ServesTAI(ue.TAI) {
+		specRef, procName := unservedTAISpecRef(regReq.RegistrationType)
+		metrics.ProcedureTotal.WithLabelValues("AMF", procName, "REJECT").Inc()
+		h.logger.WarnContext(ctx, "registration from a tracking area not served by this AMF",
+			"nf", "AMF", "procedure", procName, "interface", "N1", "direction", "IN",
+			"amf_ue_ngap_id", ue.AMFUENGAPId, "result", "REJECT",
+			"cause", int(nas.CauseNoSuitableCellsInTA),
+			"plmn", ue.TAI.MCC+ue.TAI.MNC, "tac", ue.TAI.TAC, "spec_ref", specRef)
+		return &procedures.ErrRejectCause{Cause: nas.CauseNoSuitableCellsInTA, SpecRef: specRef, Procedure: procName,
+			Err: fmt.Errorf("nas: TAI %s%s/%d not served by this AMF", ue.TAI.MCC, ue.TAI.MNC, ue.TAI.TAC)}
+	}
+
+	// Congestion back-off, before any side effect on the context.
+	// Ref: TS 24.501 §5.3.9; TS 23.501 §5.19.7.2
+	if h.rejectsForOverload(ue, regReq.RegistrationType) {
+		return h.rejectRegistrationForOverload(ctx, ue, regReq.RegistrationType, verified)
+	}
+
 	// A REGISTRATION REQUEST during a network-initiated de-registration aborts it
 	// (initial registration; mobility/periodic update after cause #62 and the other
 	// listed causes) and the registration progresses: T3522 must not fire later on
@@ -369,6 +445,19 @@ func (h *Handler) handleRegistrationRequest(
 	// Ref: TS 24.501 §5.5.2.3.5 d), e)
 	ue.StopDeregTimer()
 	ue.ClearDeregByUDM() // a UDM-triggered de-registration is superseded too
+	// A running configuration update is aborted and stays pending: the
+	// REGISTRATION ACCEPT carries the NSSAIs, and only its COMPLETE ends the
+	// update. An initial registration also releases the sessions on removed
+	// slices right away.
+	// Ref: TS 24.501 §5.4.4.6 d), §5.5.1.2.4
+	if _, ok := ue.GetConfigUpdate(); ok {
+		h.abortConfigUpdate(ctx, ue, "registration_request", false)
+		keeps := ue.SecurityCtx.Active && (regReq.RegistrationType == nas.RegistrationTypePeriodic ||
+			regReq.RegistrationType == nas.RegistrationTypeMobility)
+		if verified && !keeps {
+			h.releaseRemovedSessions(ctx, ue, ue.SessionsOnRemovedSlices(), releaseAtSMF)
+		}
+	}
 
 	// A REGISTRATION REQUEST received while a registration procedure is pending.
 	// Identical retransmission: ignored while the procedure is still in progress,
@@ -791,7 +880,7 @@ func (h *Handler) rejectRegistration(ctx context.Context, ue *amfctx.UEContext,
 		return err
 	}
 	h.logger.WarnContext(ctx, "sending REGISTRATION REJECT",
-		"procedure", "InitialRegistration",
+		"procedure", regProcedureFrom(ctx),
 		"amf_ue_ngap_id", ue.AMFUENGAPId,
 		"interface", "N1",
 		"direction", "OUT",
@@ -812,9 +901,16 @@ func (h *Handler) rejectRegistration(ctx context.Context, ue *amfctx.UEContext,
 // the N2 connection and the UE context. The rejected NSSAI goes in the Extended
 // rejected NSSAI IE when the UE set the ER-NSSAI capability (as the NSSAA
 // Configuration Update path does), else in the Rejected NSSAI IE.
-// Ref: TS 24.501 §5.5.1.2.5, §9.11.3.46, §9.11.3.75
+// Ref: TS 24.501 §5.5.1.2.5, §5.5.1.3.5, §9.11.3.46, §9.11.3.75
 func (h *Handler) rejectNoNetworkSlices(ctx context.Context, ue *amfctx.UEContext,
 	rejected []nas.RejectedSNSSAI) error {
+	return h.rejectNoNetworkSlicesAs(ctx, ue, rejected, "InitialRegistration", "TS 24.501 §5.5.1.2.5")
+}
+
+// rejectNoNetworkSlicesAs is rejectNoNetworkSlices for the named registration
+// procedure.
+func (h *Handler) rejectNoNetworkSlicesAs(ctx context.Context, ue *amfctx.UEContext,
+	rejected []nas.RejectedSNSSAI, procedure, specRef string) error {
 	body := &nas.RegistrationReject{Cause5GMM: byte(nas.CauseNoNetworkSlicesAvailable)}
 	if ue.ERNSSAISupported {
 		body.ExtendedRejectedNSSAI = procedures.ExtendedRejectedNSSAIForUE(ue, rejected)
@@ -829,7 +925,7 @@ func (h *Handler) rejectNoNetworkSlices(ctx context.Context, ue *amfctx.UEContex
 	}
 	h.logger.WarnContext(ctx, "sending REGISTRATION REJECT",
 		"nf", "AMF",
-		"procedure", "InitialRegistration",
+		"procedure", procedure,
 		"amf_ue_ngap_id", ue.AMFUENGAPId,
 		"supi", ue.SUPI,
 		"interface", "N1",
@@ -838,7 +934,7 @@ func (h *Handler) rejectNoNetworkSlices(ctx context.Context, ue *amfctx.UEContex
 		"result", "REJECT",
 		"cause", int(nas.CauseNoNetworkSlicesAvailable),
 		"rejected_nssai_count", len(rejected),
-		"spec_ref", "TS 24.501 §5.5.1.2.5",
+		"spec_ref", specRef,
 	)
 	if err := h.sender.SendDownlinkNASTransport(ue, pdu); err != nil {
 		return fmt.Errorf("nas: send RegistrationReject: %w", err)
@@ -1022,6 +1118,7 @@ func (h *Handler) handleSecurityModeComplete(
 	}
 
 	sessSync.applyTo(regAccept)
+	h.reg.ApplyConfigUpdateToAccept(ue, regAccept)
 
 	// RegistrationAccept must be integrity-protected (NAS security now active).
 	// Ref: TS 24.501 §5.5.1.2.4 step 14, TS 33.501 §6.7.2
@@ -1219,10 +1316,29 @@ func (h *Handler) handleRegistrationComplete(
 	if !h.acceptSolicited(ue, amfctx.RegStageAcceptSent, "RegistrationComplete", "TS 24.501 §5.5.1.2.4") {
 		return nil
 	}
+	isUpdate := ue.LastRegIsUpdate()
 	ue.ClearRegProc() // T3550 stopped
 	ue.Lock()
 	ue.TransitionToLocked(amfctx.GMMRegistered)
 	ue.Unlock()
+	if !isUpdate {
+		ue.SetAMDataStale(false) // am-data was read again by this registration
+	}
+	// The ACCEPT delivered a pending configuration update; NSSAA starts below, for
+	// the slices it announced as pending only.
+	cu, ok := ue.GetConfigUpdate()
+	inAccept := ok && cu.InAccept
+	if inAccept {
+		// Sessions still on removed slices, e.g. after a re-authentication.
+		// An initial registration has none on the UE side: SMF only.
+		mode := releaseViaNetwork
+		if !isUpdate {
+			mode = releaseAtSMF
+		}
+		h.releaseRemovedSessions(ctx, ue, ue.SessionsOnRemovedSlices(), mode)
+		ue.SetConfigUpdate(nil)
+		metrics.ProcedureTotal.WithLabelValues("AMF", procUCU, "OK").Inc()
+	}
 
 	h.logger.Info("Registration Complete",
 		"procedure", "InitialRegistration",
@@ -1267,12 +1383,12 @@ func (h *Handler) handleRegistrationComplete(
 	ue.Unlock()
 
 	if len(pending) > 0 {
-		if sendErr := h.SendUEPolicyContainer(ctx, ue, pending); sendErr != nil &&
-			!errors.Is(sendErr, procedures.ErrNotConnected) {
+		if sendErr := h.SendUEPolicyContainer(ctx, ue, pending); sendErr != nil {
+			metrics.ProcedureTotal.WithLabelValues("AMF", procUEPolicy, "FAILURE").Inc()
 			h.logger.Warn("auto UE policy delivery after RegistrationComplete failed",
-				"procedure", "UEPolicyDelivery",
-				"supi", ue.SUPI,
-				"error", sendErr,
+				"nf", "AMF", "procedure", "UEPolicyDelivery",
+				"supi", ue.SUPI, "interface", "N1", "direction", "OUT",
+				"result", "FAILURE", "error", sendErr,
 				"spec_ref", "TS 23.502 §4.2.4.3",
 			)
 		}
@@ -1285,6 +1401,9 @@ func (h *Handler) handleRegistrationComplete(
 	// Network Slice-Specific Authentication: kick off the first slice's EAP exchange
 	// for any S-NSSAI withheld in Phase3 (subjectToNssaa). No-op when none are pending.
 	// Ref: TS 23.502 §4.2.9.2, TS 24.501 §5.4.7.
+	if inAccept {
+		h.retryPendingNSSAA(ctx, ue, "registration_update") // deferred from the Accept
+	}
 	h.StartNSSAA(ctx, ue)
 	return nil
 }
@@ -1537,6 +1656,9 @@ func (h *Handler) sendNSSAAConfigUpdate(_ context.Context, ue *amfctx.UEContext)
 		h.logger.Warn("NSSAA Configuration Update Command send failed",
 			"procedure", "NSSAA", "supi", ue.SUPI, "error", err)
 		return
+	}
+	if h.reg.AMDataSpecLiteral() && !ue.UCUTimerRunning() {
+		ue.NoteOtherCUCAck() // its COMPLETE must not end a later supervised command
 	}
 	h.logger.Info("Configuration Update Command sent with post-NSSAA Allowed NSSAI",
 		"procedure", "NSSAA", "supi", ue.SUPI,
@@ -2030,6 +2152,8 @@ func (h *Handler) handleServiceRequest(
 	// Pending #39 releases (restart orphans, incl. the ones found just now): the
 	// command follows the Service Accept. Ref: TS 23.502 §4.3.4.2 step 4.
 	h.deliverPendingSMReleases(ctx, ue)
+	h.queueConfigUpdate(ctx, ue) // the command follows the Service Accept
+	h.retryStaleAMData(ctx, ue)
 
 	// rel19: re-initiate NSSAA for slices left PENDING. Ref: TS 23.502 §4.2.9.2
 	h.retryPendingNSSAA(ctx, ue, "service_request")
@@ -2092,6 +2216,8 @@ func (h *Handler) acceptServiceRequestNoICS(ctx context.Context, ue *amfctx.UECo
 	ue.SetCMState(amfctx.CMConnected)
 	h.notifyUEReachable(ue)
 	h.deliverPendingSMReleases(ctx, ue) // DL NAS Transport needs no ICS
+	h.queueConfigUpdate(ctx, ue)
+	h.retryStaleAMData(ctx, ue)
 	return nil
 }
 
@@ -2140,9 +2266,7 @@ func (h *Handler) releaseInactivePDUSessions(
 	log := base.With("nf", "AMF", "procedure", "ServiceRequestLocalPDUSessionRelease",
 		"supi", ue.SUPI, "amf_ue_ngap_id", ue.AMFUENGAPId)
 
-	smfDel, canDel := h.sender.(interface {
-		DeleteSMContext(ctx context.Context, smContextRef string) error
-	})
+	smfDel, canDel := h.sender.(SMContextReleaser)
 	detached := context.WithoutCancel(ctx)
 	released := make(map[uint8]struct{}, len(victims))
 	for _, v := range victims {
@@ -2181,7 +2305,8 @@ func (h *Handler) releaseInactivePDUSessions(
 		delCtx, cancel := context.WithTimeout(detached, releaseSMContextTimeout)
 		go func() {
 			defer cancel()
-			if err := smfDel.DeleteSMContext(delCtx, ref); errors.Is(err, ErrSMContextNotFound) {
+			if err := smfDel.ReleaseSMContext(delCtx, ref,
+				SMContextReleaseData{Cause: SMReleaseCausePDUSessionStatusMismatch}); errors.Is(err, ErrSMContextNotFound) {
 				log.Info("SM context already released at SMF",
 					"interface", "Nsmf", "direction", "OUT",
 					"pdu_session_id", psi, "smContextRef", ref,
@@ -2331,6 +2456,10 @@ func (h *Handler) activatePDUSessions(
 	pendingSM := make(map[uint8]struct{})
 	for _, p := range ue.PendingSMReleases() {
 		pendingSM[p.PSI] = struct{}{}
+	}
+	// Sessions on slices removed from the Allowed NSSAI are not re-activated.
+	for _, psi := range ue.SessionsOnRemovedSlices() {
+		pendingSM[psi] = struct{}{}
 	}
 	ue.Lock()
 	var targets []target
@@ -2499,11 +2628,73 @@ func (h *Handler) handleRegistrationUpdate(
 		"capability_5gmm_bits", strings.Join(ue.Capability5GMM.SetBitNames(), ","),
 	)
 
+	// rel19: the RAT check also runs on a registration update, e.g. one that
+	// aborted a de-registration with #15. Ref: TS 24.501 §5.5.2.3.5 e), Annex A.2
+	if h.reg.AMDataSpecLiteral() && regReq.RegistrationType != nas.RegistrationTypeEmergency &&
+		ue.RegistrationType != byte(nas.RegistrationTypeEmergency) && procedures.NRRestricted(ue.AMData) {
+		h.releaseDeregResources(ctx, ue, log, SMContextReleaseData{Cause: SMReleaseCauseSubscriptionChange})
+		metrics.ProcedureTotal.WithLabelValues("AMF", procedureName, "REJECT").Inc()
+		return &procedures.ErrRejectCause{Cause: nas.CauseNoSuitableCellsInTA, SpecRef: specRATRestriction,
+			Procedure: procedureName, Err: errors.New("amf: NR is restricted by the subscription")}
+	}
+
 	// Requested NSSAI of the (container) request: re-evaluate the Allowed NSSAI.
 	// Ref: TS 24.501 §5.5.1.3.2, §5.5.1.3.4; TS 23.502 §4.2.2.2.3
 	if regReq.RequestedNSSAI != nil {
 		ue.RequestedNSSAI = nssaiToSubscribed(regReq.RequestedNSSAI)
 		h.reg.ReevaluateAllowedNSSAI(ctx, ue)
+	}
+	// The rejected NSSAI of an Accept belongs to the Requested NSSAI of this
+	// request (rel19). Ref: TS 24.501 §5.5.1.3.4
+	if regReq.RequestedNSSAI == nil && h.reg.AMDataSpecLiteral() {
+		ue.Lock()
+		ue.NotAvailableNSSAI = nil
+		ue.Unlock()
+	}
+	// A UE that stopped supporting NSSAA loses its pending NSSAA.
+	// Ref: TS 23.501 §5.15.10
+	nssaaDropped := h.reg.DropNSSAAForUnsupportedUE(ue)
+	// A pending configuration update is delivered by this ACCEPT.
+	_, updatePending := ue.GetConfigUpdate()
+	var removedConnected []uint8
+	if updatePending || nssaaDropped {
+		ue.Lock()
+		noSubscription := updatePending && len(ue.SubscribedNSSAI) == 0
+		noneAllowed, newN2 := len(ue.AllowedNSSAI) == 0, ue.NASOnNewN2Connection
+		ue.Unlock()
+		if noSubscription {
+			cu, _ := ue.GetConfigUpdate()
+			h.releaseDeregResources(ctx, ue, log, SMContextReleaseData{Cause: SMReleaseCauseSliceNotAvailable})
+			metrics.ProcedureTotal.WithLabelValues("AMF", procedureName, "REJECT").Inc()
+			return h.rejectNoNetworkSlicesAs(ctx, ue, rejectedForNoSubscription(ue.RequestedNSSAI, cu.Removed),
+				procedureName, "TS 24.501 §5.5.1.3.5")
+		}
+		var requested []amfctx.SNSSAISubscribed // of this request only
+		if regReq.RequestedNSSAI != nil {
+			requested = ue.RequestedNSSAI
+		}
+		if noneAllowed {
+			if noSlices := h.reg.ResolveEmptyAllowedNSSAI(ctx, ue, requested); noSlices != nil {
+				cu, _ := ue.GetConfigUpdate()
+				rejected := noSlices.Rejected
+				if updatePending && len(requested) == 0 {
+					rejected = rejectedForNoSubscription(nil, cu.Removed)
+				}
+				h.releaseDeregResources(ctx, ue, log, SMContextReleaseData{Cause: SMReleaseCauseSliceNotAvailable})
+				metrics.ProcedureTotal.WithLabelValues("AMF", procedureName, "REJECT").Inc()
+				return h.rejectNoNetworkSlicesAs(ctx, ue, rejected, procedureName, "TS 24.501 §5.5.1.3.5")
+			}
+		}
+		h.reg.ApplyConfigUpdateNSSAA(ue, requested) // before the Accept
+		switch {
+		case !updatePending:
+		case newN2:
+			// No NG-RAN resources: released now, the UE learns it from the PDU
+			// session status IE. Ref: TS 23.502 §4.3.4.2 step 1c NOTE 2
+			h.releaseRemovedSessions(ctx, ue, ue.SessionsOnRemovedSlices(), releaseAtSMF)
+		default:
+			removedConnected = ue.SessionsOnRemovedSlices()
+		}
 	}
 	// PDU session status / Uplink data status IEs. Ref: TS 24.501 §5.5.1.3.4
 	sessSync := h.syncPDUSessions(ctx, ue, regReq, log)
@@ -2513,6 +2704,7 @@ func (h *Handler) handleRegistrationUpdate(
 		return fmt.Errorf("%s: build accept: %w", procedureName, err)
 	}
 	sessSync.applyTo(regAccept)
+	h.reg.ApplyConfigUpdateToAccept(ue, regAccept)
 
 	nasPDU, err := h.sendNASSecured(ue, nas.PDMobilityManagement,
 		nas.MsgTypeRegistrationAccept, regAccept)
@@ -2561,6 +2753,7 @@ func (h *Handler) handleRegistrationUpdate(
 		// Uplink data pending: re-establish the user plane over the existing N2
 		// connection, no ICS carries it. Ref: TS 24.501 §5.5.1.3.4
 		h.sendReactivatedSessions(ctx, ue, sessSync.Items, log)
+		h.releaseRemovedSessions(ctx, ue, removedConnected, releaseViaNetwork)
 		return h.finishRegistrationUpdate(ctx, ue, log, specRef)
 	}
 
@@ -2625,8 +2818,12 @@ func (h *Handler) finishRegistrationUpdate(ctx context.Context, ue *amfctx.UECon
 	// AN Release). Ref: TS 23.501 §5.3.2
 	h.notifyUEReachable(ue)
 
-	// rel19: re-initiate NSSAA for slices left PENDING. Ref: TS 23.502 §4.2.9.2
-	h.retryPendingNSSAA(ctx, ue, "registration_update")
+	// rel19: re-initiate NSSAA for slices left PENDING; an Accept that carried a
+	// configuration update waits for the COMPLETE. Ref: TS 23.502 §4.2.9.2
+	if cu, ok := ue.GetConfigUpdate(); !ok || !cu.InAccept {
+		h.retryPendingNSSAA(ctx, ue, "registration_update")
+	}
+	h.retryStaleAMData(ctx, ue)
 	return nil
 }
 
@@ -2695,6 +2892,12 @@ func (h *Handler) handleDeregistration(
 	ue.StopNSSAATimer()
 	ue.StopDeregTimer()
 	ue.ClearRegProc() // a pending registration is superseded by the de-registration
+	// A running configuration update is aborted (TS 24.501 §5.4.4.6 c)); the
+	// sessions are released with the registration.
+	h.countSupersededConfigUpdate(ctx, ue)
+	ue.StopUCUTimer()
+	ue.SetN2ReleasedHook(nil)
+	ue.SetConfigUpdate(nil)
 
 	// Step 1: if UE is not switching off, send Deregistration Accept (TS 24.501 §8.2.12.2).
 	if !deregReq.SwitchOff {
@@ -2706,9 +2909,7 @@ func (h *Handler) handleDeregistration(
 
 	// Step 2: release all PDU sessions at SMF (PFCP teardown happens in SMF→UPF).
 	// Ref: TS 23.502 §4.2.2.3.2 step 2
-	smfDel, canDel := h.sender.(interface {
-		DeleteSMContext(ctx context.Context, smContextRef string) error
-	})
+	smfDel, canDel := h.sender.(SMContextReleaser)
 	ue.Lock()
 	sessions := make(map[uint8]*amfctx.PDUSession, len(ue.PDUSessions))
 	for k, v := range ue.PDUSessions {
@@ -2723,7 +2924,11 @@ func (h *Handler) handleDeregistration(
 	h.dropPendingReleases(ue, psis) // pending #39 releases die with the registration
 	for _, sess := range sessions {
 		if sess.SMFInstanceID != "" && canDel {
-			if err := smfDel.DeleteSMContext(ctx, sess.SMFInstanceID); err != nil && !errors.Is(err, ErrSMContextNotFound) {
+			err := smfDel.ReleaseSMContext(ctx, sess.SMFInstanceID, SMContextReleaseData{})
+			if errors.Is(err, ErrSMContextNotFound) {
+				h.logSMContextAlreadyReleased(ctx, "Deregistration", ue.SUPI, ue.AMFUENGAPId,
+					sess.SMFInstanceID, sess.PDUSessionID)
+			} else if err != nil {
 				log.Warn("SMF DeleteSMContext failed during deregistration",
 					"smContextRef", sess.SMFInstanceID, "error", err)
 			}
@@ -2753,12 +2958,20 @@ func (h *Handler) handleDeregistration(
 
 	// Step 3c: release UE policy association at PCF (Npcf_UEPolicyControl / URSP).
 	// Non-fatal. Ref: TS 29.525 §4.2.5, TS 23.502 §4.2.2.3.2 step 3
-	if ue.PolicyAssociationID != "" {
-		if err := h.reg.ReleasePCFPolicy(ctx, ue.PolicyAssociationID); err != nil {
+	ue.MarkUEPolicyAssocReleased() // also with no id yet: a Create may be in flight
+	ue.Lock()
+	polID := ue.PolicyAssociationID
+	ue.Unlock()
+	if polID != "" {
+		if err := h.reg.ReleasePCFPolicy(ctx, polID); err != nil {
 			log.Warn("PCF UE policy release failed (non-fatal)", "error", err,
-				"pol_asso_id", ue.PolicyAssociationID)
+				"pol_asso_id", polID)
 		}
-		ue.PolicyAssociationID = ""
+		ue.Lock()
+		if ue.PolicyAssociationID == polID {
+			ue.PolicyAssociationID = ""
+		}
+		ue.Unlock()
 	}
 
 	// Step 4: mark context for deferred removal and release the N2 UE context at the gNB.
@@ -2822,7 +3035,7 @@ func (h *Handler) SendNetworkDeregistration(ctx context.Context, ue *amfctx.UECo
 // half octet to zero (rel17 keeps the frozen legacy 0x7 nibble). The state change
 // and the timer happen only after a successful send.
 // Ref: TS 23.502 §4.2.2.3.3, TS 24.501 §5.5.2.3.1, §8.2.14, Table 8.2.14.1.1
-func (h *Handler) sendNetworkDeregistrationReq(_ context.Context, ue *amfctx.UEContext, deregReq *nas.DeregistrationRequestNW, procedure, specRef string) error {
+func (h *Handler) sendNetworkDeregistrationReq(ctx context.Context, ue *amfctx.UEContext, deregReq *nas.DeregistrationRequestNW, procedure, specRef string) error {
 	if h.reg.NSSAASpecLiteral() {
 		deregReq.SpareHalfOctetZero = true
 	}
@@ -2847,6 +3060,9 @@ func (h *Handler) sendNetworkDeregistrationReq(_ context.Context, ue *amfctx.UEC
 
 	ue.TransitionTo(amfctx.GMMDeregisteredInitiated)
 	ue.StopNSSAATimer() // an NSSAA exchange (T3575) dies with the registration
+	h.countSupersededConfigUpdate(ctx, ue)
+	ue.StopUCUTimer()
+	ue.SetN2ReleasedHook(nil)
 	h.armDeregT3522(ue, deregReq, 0)
 	log.Info("Deregistration Request (NW) sent — awaiting UE accept")
 	return nil
@@ -2881,7 +3097,7 @@ func (h *Handler) handleNWDeregistrationAccept(ctx context.Context, ue *amfctx.U
 // Ref: TS 23.502 §4.2.2.3.3
 func (h *Handler) completeNWDeregistration(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger) {
 	// Teardown PDU sessions (no-op when already released, UDM-triggered path).
-	h.releaseSMContexts(ctx, ue, log, "NW deregistration")
+	h.releaseSMContexts(ctx, ue, log, "NW deregistration", SMContextReleaseData{})
 
 	if ue.DeregByUDM() {
 		// The UDM already removed the AMF registration (Nudm_UECM_DeregistrationNotification):
@@ -3062,10 +3278,13 @@ func (h *Handler) handleULNASTransport(
 			"spec_ref", "TS 24.501 §6.3.2.2.3",
 		)
 		if existingSession.SMFInstanceID != "" {
-			if smfDel, ok := h.sender.(interface {
-				DeleteSMContext(ctx context.Context, smContextRef string) error
-			}); ok {
-				if err := smfDel.DeleteSMContext(ctx, existingSession.SMFInstanceID); err != nil {
+			if smfDel, ok := h.sender.(SMContextReleaser); ok {
+				err := smfDel.ReleaseSMContext(ctx, existingSession.SMFInstanceID,
+					SMContextReleaseData{Cause: SMReleaseCauseDuplicateSessionID})
+				if errors.Is(err, ErrSMContextNotFound) {
+					h.logSMContextAlreadyReleased(ctx, "PDUSessionEstablishment", ue.SUPI, ue.AMFUENGAPId,
+						existingSession.SMFInstanceID, pduSessionID)
+				} else if err != nil {
 					log.Warn("failed to delete displaced SMF context",
 						"pdu_session_id", pduSessionID,
 						"smContextRef", existingSession.SMFInstanceID,
@@ -3074,8 +3293,10 @@ func (h *Handler) handleULNASTransport(
 				}
 			}
 		}
+		// A release still pending or in flight for the displaced context must
+		// not survive onto the new session of this PSI.
 		ue.Lock()
-		delete(ue.PDUSessions, pduSessionID)
+		h.dropPDUSessionLocked(ue, pduSessionID, existingSession)
 		ue.Unlock()
 		// Fall through to establish the new session below.
 	}
@@ -3097,6 +3318,21 @@ func (h *Handler) handleULNASTransport(
 	dnn := "internet"
 	if transport.DNN != nil {
 		dnn = *transport.DNN
+	}
+
+	// No allowed slice after a subscription change: nothing is established until
+	// the UE has registered again. Ref: TS 23.502 §4.2.4.2 step 4
+	if _, pending := ue.GetConfigUpdate(); pending && pduSessionID != 0 {
+		ue.Lock()
+		noneAllowed := len(ue.AllowedNSSAI) == 0
+		ue.Unlock()
+		if noneAllowed {
+			log.Warn("PDU session rejected - no allowed S-NSSAI until the UE registers again",
+				"pdu_session_id", pduSessionID, "result", "REJECT", "cause", nas.CausePayloadNotForwarded,
+				"spec_ref", "TS 23.502 §4.2.4.2; TS 24.501 §5.4.5.2.5")
+			return h.rejectULNASTransport(ue, pduSessionID, transport.PayloadContainerType,
+				transport.PayloadContainer, uint8(nas.CausePayloadNotForwarded))
+		}
 	}
 
 	// Resolve the S-NSSAI for this session. The UE-requested slice is honoured
@@ -3131,7 +3367,7 @@ func (h *Handler) handleULNASTransport(
 	// Use the subscribed DNN as the default only when the UE did NOT provide one.
 	// Per TS 23.502 §4.3.2.2.1: the subscribed DNN is substituted only when the
 	// UE omits the DNN IE. When the UE provides an explicit DNN it is honoured
-	// (the SMF will fall back to the internet pool if the DNN has no pool entry).
+	// (the SMF rejects an unknown or unsubscribed DNN with 5GSM cause #27).
 	if !ueProvidedDNN && snssai.DNN != "" {
 		dnn = snssai.DNN
 		log.Info("PDU Session: UE provided no DNN — using subscribed default",
@@ -3181,7 +3417,9 @@ func (h *Handler) handleULNASTransport(
 		}
 	}
 
-	smContextRef, n1SmRespBody, n2SmInfo, smfFeatures, err := smfClient.CallSMF(ctx, ue.SUPI, dnn, pduSessionID, transport.PayloadContainer, snssai)
+	// The SMF client fills statusSub when it sends a smContextStatusUri.
+	createCtx, statusSub := amfctx.WithStatusSubscription(ctx)
+	smContextRef, n1SmRespBody, n2SmInfo, smfFeatures, err := smfClient.CallSMF(createCtx, ue.SUPI, dnn, pduSessionID, transport.PayloadContainer, snssai)
 	if err != nil {
 		var ce *SMContextCreateError
 		if errors.As(err, &ce) && len(ce.N1SmMsg) > 0 {
@@ -3235,6 +3473,8 @@ func (h *Handler) handleULNASTransport(
 	// N2SmTransfer is cached for N2 handover: the target gNB needs the UPF's
 	// GTP-U endpoint (uL-NGU-UP-TNL-Information) in HandoverRequestTransfer,
 	// which has the same APER structure as PDUSessionResourceSetupRequestTransfer.
+	// Locked: the SM context status callback reads the map concurrently.
+	ue.Lock()
 	ue.PDUSessions[pduSessionID] = &amfctx.PDUSession{
 		PDUSessionID:  pduSessionID,
 		SMFInstanceID: smContextRef,
@@ -3243,7 +3483,9 @@ func (h *Handler) handleULNASTransport(
 		SNSSAI:        snssai,
 		N2SmTransfer:  n2SmInfo,
 		Features:      smfFeatures,
+		NotifyID:      statusSub.NotifyID,
 	}
+	ue.Unlock()
 	h.reg.PersistUE(ctx, ue)
 
 	// Send NGAP PDU Session Resource Setup Request to gNB
@@ -3277,6 +3519,13 @@ func (h *Handler) handleUEPolicyDelivery(
 		"spec_ref", "TS 24.501 Annex D",
 	)
 
+	// Every container goes unchanged to the UPDP subscriber, whatever its type.
+	// Ref: TS 23.502 §4.2.4.3 step 5; TS 29.518 §5.2.2.3.5.4
+	if h.uePolicyNotifier == nil || !h.uePolicyNotifier.NotifyUEPolicy(ctx, ue, container) {
+		log.Info("no UPDP subscription — UE policy container only logged",
+			"policy_container_bytes", len(container), "result", "OK")
+	}
+
 	if len(container) < 2 {
 		log.Warn("UE policy container too short", "len", len(container))
 		return nil
@@ -3291,15 +3540,9 @@ func (h *Handler) handleUEPolicyDelivery(
 			"result", "OK",
 		)
 	case updsManageUEPolicyCommandReject:
-		cause := uint8(0)
-		if len(container) > 2 {
-			cause = container[2]
-		}
-		log.Warn("MANAGE UE POLICY COMMAND REJECT received — UE rejected URSP delivery",
-			"pti", fmt.Sprintf("0x%02X", pti),
-			"cause", fmt.Sprintf("0x%02X", cause),
-			"result", "REJECT",
-		)
+		logUEPolicyReject(log.With("pti", fmt.Sprintf("0x%02X", pti)), container[2:])
+		// Its own label: the delivery itself was already counted when sent.
+		metrics.ProcedureTotal.WithLabelValues("AMF", "UEPolicyCommandReject", "REJECT").Inc()
 	default:
 		log.Warn("Unhandled UE policy delivery message type",
 			"msg_type", fmt.Sprintf("0x%02X", msgType),
@@ -3570,16 +3813,18 @@ func (h *Handler) handlePDUSessionRelease(
 
 	// Call SMF to delete the SM context (async — fire and forget, PFCP teardown happens there)
 	if smContextRef != "" {
-		smfDel, canDel := h.sender.(interface {
-			DeleteSMContext(ctx context.Context, smContextRef string) error
-		})
+		smfDel, canDel := h.sender.(SMContextReleaser)
 		if canDel {
 			// Detach from the caller's context: this outlives the handler that
 			// spawned it, and a cancelled ctx aborts the DELETE in flight.
 			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseSMContextTimeout)
+			supi, ngapID := ue.SUPI, ue.AMFUENGAPId
 			go func() {
 				defer cancel()
-				if err := smfDel.DeleteSMContext(delCtx, smContextRef); err != nil {
+				err := smfDel.ReleaseSMContext(delCtx, smContextRef, SMContextReleaseData{})
+				if errors.Is(err, ErrSMContextNotFound) {
+					h.logSMContextAlreadyReleased(delCtx, "PDUSessionRelease", supi, ngapID, smContextRef, pduSessionID)
+				} else if err != nil {
 					log.Warn("SMF DeleteSMContext failed", "error", err, "smContextRef", smContextRef)
 				} else {
 					log.Info("SMF DeleteSMContext succeeded", "smContextRef", smContextRef)
@@ -3677,7 +3922,7 @@ func (h *Handler) InitiateNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 		}
 		log.Info("CM-IDLE UE, N1 delivery skipped - PDU session released locally",
 			"result", "OK", "spec_ref", "TS 24.501 §6.3.3.2 b)")
-		h.releaseLocally(ctx, ue, pduSessionID, "CM_IDLE_LOCAL_RELEASE")
+		h.releaseLocally(ctx, ue, pduSessionID, cause, "CM_IDLE_LOCAL_RELEASE")
 		return nil
 	}
 
@@ -3703,7 +3948,7 @@ func (h *Handler) InitiateNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 	// completeNetworkPDUSessionRelease. The context is detached from the caller's
 	// (an HTTP mgmt request whose ctx is cancelled as soon as it returns 202) but
 	// keeps its values so the correlation_id survives into the SBI call.
-	h.armReleaseGuard(ctx, ue, pduSessionID, smContextRef, log)
+	h.armReleaseGuard(ctx, ue, pduSessionID, smContextRef, cause, log)
 
 	log.Info("NW PDU Session Release Command sent",
 		"interface", "N2", "direction", "OUT",
@@ -3719,7 +3964,7 @@ func (h *Handler) InitiateNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 // the session from the UE context. Safe to call more than once and for sessions
 // that were never NW-released; both are no-ops.
 //
-// Ref: TS 23.502 §4.3.4.2 steps 7-8, TS 29.502 §5.2.2.3.3.
+// Ref: TS 23.502 §4.3.4.2 steps 7-8, TS 29.502 §5.2.2.4.
 func (h *Handler) completeNetworkPDUSessionRelease(ctx context.Context, ue *amfctx.UEContext, pduSessionID uint8, reason string) {
 	key := pendingReleaseKey(ue.AMFUENGAPId, pduSessionID)
 	v, ok := h.pendingRelease.LoadAndDelete(key)
@@ -3731,7 +3976,13 @@ func (h *Handler) completeNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 		if st.guard != nil {
 			st.guard.Stop()
 		}
-		ue.ClearPendingSMRelease(pduSessionID)
+		// A slow completion must not touch a newer session on the same PSI
+		// (TS 23.502 §4.3.4.2; docs/procedures/SMContextStatusNotify.md §7).
+		ue.Lock()
+		if sess, ok := ue.PDUSessions[pduSessionID]; !ok || sess.SMFInstanceID == st.smContextRef {
+			ue.ClearPendingSMReleaseLocked(pduSessionID)
+		}
+		ue.Unlock()
 
 		log := h.logger.With(
 			"procedure", "NetworkPDUSessionRelease",
@@ -3742,22 +3993,27 @@ func (h *Handler) completeNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 			"reason", reason,
 		)
 
+		cause, hasCause := h.releaseSBICause.LoadAndDelete(key)
 		if st.smContextRef != "" {
-			if smfDel, canDel := h.sender.(interface {
-				DeleteSMContext(ctx context.Context, smContextRef string) error
-			}); canDel {
+			if smfDel, canDel := h.sender.(SMContextReleaser); canDel {
 				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseSMContextTimeout)
 				defer cancel()
-				if err := smfDel.DeleteSMContext(delCtx, st.smContextRef); errors.Is(err, ErrSMContextNotFound) {
+				data := networkReleaseData(reason, st.cause5GSM)
+				if hasCause && reason != releaseInactivePDUSessionReason {
+					if c := cause.(sliceReleaseCause); c.smContextRef == st.smContextRef {
+						data.Cause = c.cause
+					}
+				}
+				if err := smfDel.ReleaseSMContext(delCtx, st.smContextRef, data); errors.Is(err, ErrSMContextNotFound) {
 					log.Info("SM context already released at SMF",
 						"interface", "Nsmf", "direction", "OUT",
-						"spec_ref", "TS 29.502 §5.2.2.3.3",
+						"spec_ref", "TS 29.502 §5.2.2.4",
 						"result", "OK", "cause", "ALREADY_RELEASED",
 					)
 				} else if err != nil {
 					log.Warn("SMF DeleteSMContext failed on NW PDU release",
 						"interface", "Nsmf", "direction", "OUT",
-						"spec_ref", "TS 29.502 §5.2.2.3.3",
+						"spec_ref", "TS 29.502 §5.2.2.4",
 						"result", "FAILURE", "error", err,
 					)
 				} else {
@@ -3770,9 +4026,11 @@ func (h *Handler) completeNetworkPDUSessionRelease(ctx context.Context, ue *amfc
 			}
 		}
 
-		// Remove PDU session from UE context
+		// Remove PDU session from UE context, only if it is still the one released
 		ue.Lock()
-		delete(ue.PDUSessions, pduSessionID)
+		if sess, ok := ue.PDUSessions[pduSessionID]; ok && sess.SMFInstanceID == st.smContextRef {
+			delete(ue.PDUSessions, pduSessionID)
+		}
 		ue.Unlock()
 		h.reg.PersistUE(ctx, ue)
 
@@ -4023,7 +4281,12 @@ func nssaiToSubscribed(n *nas.NSSAI) []amfctx.SNSSAISubscribed {
 // Note: URSP delivery no longer uses this procedure — it uses the UE policy
 // delivery service over DL NAS TRANSPORT (see SendUEPolicyContainer).
 // Ref: TS 24.501 §8.2.30
-func (h *Handler) handleConfigurationUpdateComplete(_ context.Context, ue *amfctx.UEContext) error {
+func (h *Handler) handleConfigurationUpdateComplete(ctx context.Context, ue *amfctx.UEContext) error {
+	// Only the command supervised by T3555 has a follow-up.
+	if !ue.ConsumeOtherCUCAck() && configUpdateAwaitsAck(ue) {
+		h.completeConfigUpdate(ctx, ue)
+		return nil
+	}
 	h.logger.Info("ConfigurationUpdateComplete received",
 		"procedure", "UEConfigurationUpdate",
 		"supi", ue.SUPI,
@@ -4071,11 +4334,18 @@ func (h *Handler) SendUEPolicyContainer(
 		PayloadContainerType: nas.PayloadContainerTypeUEPolicy,
 		PayloadContainer:     container,
 	}
+	ue.LockDLNAS() // COUNT allocation + encode + send atomic per UE
 	nasPDU, err := h.sendNASSecured(ue, nas.PDMobilityManagement,
 		nas.MsgTypeDLNASTransport, dlTransport)
-	if err != nil {
-		return fmt.Errorf("nas: encode DL NAS Transport (UE policy): %w", err)
+	if err == nil {
+		err = h.sender.SendDownlinkNASTransport(ue, nasPDU)
 	}
+	ue.UnlockDLNAS()
+	if err != nil {
+		return fmt.Errorf("nas: send DL NAS Transport (UE policy): %w", err)
+	}
+	// Terminal result of a delivery; a failure is counted where it is given up.
+	metrics.ProcedureTotal.WithLabelValues("AMF", procUEPolicy, "OK").Inc()
 
 	ue.Lock()
 	ue.URSPVersion++
@@ -4089,10 +4359,13 @@ func (h *Handler) SendUEPolicyContainer(
 		"ursp_version", version,
 		"nas_pdu_hex", fmt.Sprintf("%X", nasPDU),
 		"interface", "N1", "direction", "OUT",
+		"result", "OK",
 		"spec_ref", "TS 24.501 §5.4.5 / Annex D",
 	)
-	h.reg.PersistUE(ctx, ue)
-	return h.sender.SendDownlinkNASTransport(ue, nasPDU)
+	if h.reg != nil {
+		h.reg.PersistUE(ctx, ue)
+	}
+	return nil
 }
 
 // releaseDisplacedContext cleans up a UEContext that was superseded by a fresh
@@ -4120,14 +4393,16 @@ func (h *Handler) releaseDisplacedContext(ctx context.Context, stale *amfctx.UEC
 		"spec_ref", "TS 23.502 §4.2.2.2.2",
 	)
 
-	smfDel, canDel := h.sender.(interface {
-		DeleteSMContext(ctx context.Context, smContextRef string) error
-	})
+	smfDel, canDel := h.sender.(SMContextReleaser)
 	for _, sess := range sessions {
 		if sess.SMFInstanceID == "" || !canDel {
 			continue
 		}
-		if err := smfDel.DeleteSMContext(ctx, sess.SMFInstanceID); err != nil {
+		err := smfDel.ReleaseSMContext(ctx, sess.SMFInstanceID, SMContextReleaseData{})
+		if errors.Is(err, ErrSMContextNotFound) {
+			h.logSMContextAlreadyReleased(ctx, "InitialRegistration", supi, stale.AMFUENGAPId,
+				sess.SMFInstanceID, sess.PDUSessionID)
+		} else if err != nil {
 			h.logger.Warn("SMF DeleteSMContext failed for displaced context",
 				"supi", supi,
 				"smContextRef", sess.SMFInstanceID,
@@ -4140,4 +4415,67 @@ func (h *Handler) releaseDisplacedContext(ctx context.Context, stale *amfctx.UEC
 	// Remove the stale context from AMF indexes. mgr.Remove guards against
 	// accidentally removing the SUPI/DB record that already belongs to the new context.
 	h.reg.RemoveUEContext(ctx, stale)
+}
+
+// networkReleaseData selects the Nsmf Cause of a network-initiated release that
+// completes: a PDU session status mismatch wins over the 5GSM cause; #39 is a
+// reactivation; no value fits the others.
+// Ref: TS 29.502 Table 6.1.6.3.8-1
+func networkReleaseData(reason string, cause5GSM uint8) SMContextReleaseData {
+	switch {
+	case reason == releaseInactivePDUSessionReason:
+		return SMContextReleaseData{Cause: SMReleaseCausePDUSessionStatusMismatch}
+	case cause5GSM == nas.Cause5GSMReactivationRequested:
+		return SMContextReleaseData{Cause: SMReleaseCauseReactivation}
+	}
+	return SMContextReleaseData{}
+}
+
+// logSMContextAlreadyReleased records a release answered with "SM context not
+// found": the context is gone, which is the wanted outcome. It logs from the base
+// logger, not the caller's, whose interface/direction/spec_ref would repeat
+// JSON keys (slog never de-duplicates them).
+// Ref: TS 29.502 §5.2.2.4
+func (h *Handler) logSMContextAlreadyReleased(ctx context.Context, procedure, supi string,
+	amfUENGAPID int64, smContextRef string, psi uint8) {
+	h.logger.Info("SM context already released at SMF",
+		"procedure", procedure, "supi", supi, "amf_ue_ngap_id", amfUENGAPID,
+		"correlation_id", logging.CorrelationID(ctx),
+		"interface", "Nsmf", "direction", "OUT",
+		"pdu_session_id", psi, "smContextRef", smContextRef,
+		"result", "OK", "cause", "ALREADY_RELEASED",
+		"spec_ref", "TS 29.502 §5.2.2.4")
+}
+
+// unservedTAISpecRef returns the spec clause and procedure name used when a
+// registration of the given type is rejected for an unserved TAI.
+func unservedTAISpecRef(t nas.RegistrationType) (specRef, procedure string) {
+	switch t {
+	case nas.RegistrationTypeMobility:
+		return "TS 24.501 §5.5.1.3.5", "MobilityRegistrationUpdate"
+	case nas.RegistrationTypePeriodic:
+		return "TS 24.501 §5.5.1.3.5", "PeriodicRegistrationUpdate"
+	default:
+		return "TS 24.501 §5.5.1.2.5", "InitialRegistration"
+	}
+}
+
+type regProcedureKey struct{}
+
+// withRegProcedure records the registration procedure name (empty = keep the
+// default) so the REGISTRATION REJECT log names the right procedure.
+func withRegProcedure(ctx context.Context, name string) context.Context {
+	if name == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, regProcedureKey{}, name)
+}
+
+// regProcedureFrom returns the procedure name set by withRegProcedure, or
+// InitialRegistration.
+func regProcedureFrom(ctx context.Context) string {
+	if n, ok := ctx.Value(regProcedureKey{}).(string); ok && n != "" {
+		return n
+	}
+	return "InitialRegistration"
 }

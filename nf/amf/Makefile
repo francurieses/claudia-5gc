@@ -13,7 +13,7 @@ test:
 test-functional:
 	@if [ -d tests/features ]; then \
 		cd $(ROOT) && go test -tags=functional ./nf/$(NF)/tests/features/... && \
-		go test -tags=functional ./nf/$(NF)/cmd/amf/ -run 'TestFeatureNegotiationConsumer|TestNSSAAE2E' ; \
+		go test -tags=functional ./nf/$(NF)/cmd/amf/ -run 'TestFeatureNegotiationConsumer|TestNSSAAE2E|TestSMContextReleaseFeatures|TestSMContextStatus(Create|Callback)Features|TestSDMNotifyGetFeatures|TestUEPolicyDeliveryFeatures' ; \
 	else \
 		echo "no features dir"; \
 	fi

@@ -284,7 +284,7 @@ type RegistrationAccept struct {
 	// Rel-17+ Table 8.2.7.1.1). Not yet encoded.
 	ExtendedEmergencyNumberList []byte
 	// IEI 0x90 (TV, half-octet) — Network slicing indication (TS 24.501
-	// §9.11.3.36; was wrongly commented 0x9A). Not yet encoded.
+	// §9.11.3.36; was wrongly commented 0x9A). nil = absent.
 	NetworkSlicingIndication *byte
 }
 
@@ -433,6 +433,12 @@ func EncodeRegistrationAccept(ra *RegistrationAccept) ([]byte, error) {
 	}
 	out = append(out, EncodePDUSessionReactivationResultErrorCause(ra.PDUSessionReactivationResultErrorCause)...)
 
+	// IEI 9- — Network slicing indication (TV half octet), after LADN information
+	// and MICO, before the Service area list. Ref: TS 24.501 Table 8.2.7.1.1
+	if ra.NetworkSlicingIndication != nil {
+		out = append(out, 0x90|(*ra.NetworkSlicingIndication&0x0F))
+	}
+
 	// IEI 0x27 — Service area list (TLV), after PDU session reactivation result
 	// (and LADN info / MICO / NSSAI inclusion mode) and before T3512 value
 	// per TS 24.501 Table 8.2.7.1.1; §9.11.3.49.
@@ -497,6 +503,11 @@ func DecodeRegistrationAccept(b []byte) (*RegistrationAccept, error) {
 		iei, err := rdr.ReadByte()
 		if err != nil {
 			break
+		}
+		if iei&0xF0 == 0x90 { // Network slicing indication — TV half octet
+			v := iei & 0x0F
+			ra.NetworkSlicingIndication = &v
+			continue
 		}
 		switch iei {
 		case 0x77: // 5G-GUTI — IE6 (2-byte length)

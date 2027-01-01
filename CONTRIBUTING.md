@@ -47,8 +47,9 @@ Read the referenced 3GPP TS first, then follow these steps — do not skip any:
 
 ## Code Standards
 
-- `gofmt` + `goimports` are mandatory. `golangci-lint` does not yet support Go 1.26.2, so the
-  CI lint job is disabled; if `make lint` fails, check the failure is pre-existing on a clean tree.
+- `gofmt` + `goimports` are mandatory. Lint with `golangci-lint` v2 built with Go >= 1.26 (v2.14.0+).
+  `make ci-lint` checks only the lines you changed (`BASE=<rev>` sets the comparison point). The CI
+  lint job is still disabled; if `make lint` fails, check the failure is pre-existing on a clean tree.
 - No new external dependencies without justification in the PR description.
 - Do not copy code from Open5GS. free5GC codecs (Apache-2.0) are acceptable.
 - Contributions are licensed under GPL-3.0-or-later. New dependencies must be GPL-3.0-compatible

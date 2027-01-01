@@ -6,6 +6,13 @@
 #  §8.2.65 Recovery Time Stamp; TS 23.007 §19A PFCP based restart procedures;
 #  TS 23.527 §4.2 N4 Failure and Restart Detection, §4.3 UPF restoration;
 #  TS 23.502 §4.3.4.2 SMF-requested PDU Session Release)
+# Long outage and CM-IDLE UEs (SMF-014, rules L1-L5 of the procedure doc; TS
+# 23.527 §4.3.3, TS 29.244 §6.2.6, TS 24.501 §6.3.3): the recovery release asks
+# for 5GSM cause #39 "reactivation requested" (L1); on PEER_NOT_RESPONDING it is
+# held until the next successful Association Setup, with no PFCP Session
+# Deletion/Modification afterwards (L2, L3); CreateSMContext needs a current
+# association and is otherwise rejected with 5GSM #26 after the gate timeout
+# (L4); a held session is released at most once (L5).
 #
 # Scope: these scenarios exercise the SMF-side PFCP node supervisor in-process
 # against a fake UPF on a loopback UDP socket and a fake AMF management API
@@ -102,11 +109,15 @@ Feature: PFCP node-level recovery at the SMF
     Then the SMF retransmits the PFCP Heartbeat Request with the same sequence number after T1, N1 times
     And the SMF logs procedure "PfcpNodeLevelRecovery" with cause "PEER_NOT_RESPONDING"
     And the SMF PFCP association state leaves "ASSOCIATED"
-    And the fake AMF management API receives exactly one release request for each of the 2 PDU sessions
+    And both PDU sessions are in state "RELEASING"
+    And the fake AMF management API receives 0 release requests
     And the SMF increments fivegc_procedure_total for nf "SMF" procedure "PfcpHeartbeat" with result "FAILURE"
     And the SMF retries PFCP Association Setup with backoff
+    And the fake AMF management API receives 0 release requests
     When the fake UPF starts answering again
     Then the SMF PFCP association state becomes "ASSOCIATED" within the deadline
+    And the fake AMF management API receives exactly one release request for each of the 2 PDU sessions
+    And each release request asks for 5GSM cause 39
 
   Scenario: AMF management release failure falls back to local release of the SM context
     Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
@@ -161,3 +172,83 @@ Feature: PFCP node-level recovery at the SMF
     And the SMF tracked UPF Recovery Time Stamp baseline is not "T1" until a Heartbeat Response carries it
     And the fake AMF management API receives 0 release requests
     And the PDU session of "imsi-001010000000001" remains in state "ACTIVE"
+
+  Scenario Outline: Recovery release requests 5GSM cause 39 reactivation requested for <detection>
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF holds 2 active PDU sessions established on the UPF before Recovery Time Stamp "T1"
+    When the fake UPF <failure>
+    Then the SMF logs procedure "PfcpNodeLevelRecovery" with cause "<detection>"
+    And the fake AMF management API receives exactly one release request for each of the 2 PDU sessions
+    And each release request asks for 5GSM cause 39
+
+    Examples:
+      | detection           | failure                                                                        |
+      | PEER_RESTART        | restarts and answers the next PFCP Heartbeat Request with the newer Recovery Time Stamp "T1" |
+      | PEER_NOT_RESPONDING | stops answering PFCP Heartbeat Requests and later starts answering again        |
+
+  Scenario: No PFCP Session Deletion or Modification for a held session after re-association
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF holds 2 active PDU sessions established on the UPF
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the fake UPF starts answering again
+    Then the SMF PFCP association state becomes "ASSOCIATED" within the deadline
+    And the fake AMF management API receives exactly one release request for each of the 2 PDU sessions
+    When the AMF POSTs ReleaseSMContext for each of the 2 PDU sessions
+    Then no PFCP Session Deletion Request is sent to the UPF for the released sessions
+    And no PFCP Session Modification Request is sent to the UPF for the released sessions
+    And no SM context is left on the SMF for the released sessions
+
+  Scenario: CreateSMContext during a UPF outage is rejected with 5GSM cause 26 after the gate timeout
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF association gate timeout is short
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the AMF POSTs CreateSMContext for "imsi-001010000000004" PSI 1
+    Then the SMF holds the CreateSMContext request until the association gate timeout expires
+    And the SMF answers with SmContextCreateError status 500 cause "SYSTEM_FAILURE"
+    And the response n1SmMsg is a PDU SESSION ESTABLISHMENT REJECT with 5GSM cause 26
+    And no PFCP Session Establishment Request is sent to the UPF
+    And no SM context is left on the SMF for "imsi-001010000000004"
+
+  Scenario: CreateSMContext waiting in the association gate succeeds when the UPF returns in time
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF association gate timeout exceeds the time the fake UPF needs to return
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the AMF POSTs CreateSMContext for "imsi-001010000000004" PSI 1
+    Then no PFCP Session Establishment Request is sent to the UPF while the SMF is not associated
+    When the fake UPF starts answering again
+    Then the CreateSMContext request is accepted with 201
+    And the fake UPF receives a PFCP Session Establishment Request after the PFCP Association Setup Response
+    And the PDU session of "imsi-001010000000004" remains in state "ACTIVE"
+    And the fake AMF management API receives no release request for "imsi-001010000000004"
+
+  Scenario: Held session deleted during the outage gets no AMF release request
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF holds a PDU session "imsi-001010000000001" PSI 1 established on the UPF
+    And the SMF holds a PDU session "imsi-001010000000002" PSI 1 established on the UPF
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the AMF POSTs ReleaseSMContext for "imsi-001010000000001" PSI 1
+    And the fake UPF starts answering again
+    Then the SMF PFCP association state becomes "ASSOCIATED" within the deadline
+    And the fake AMF management API receives exactly one DELETE "/amf/v1/ue-contexts/imsi-001010000000002/pdu-sessions/1"
+    And the fake AMF management API receives no release request for "imsi-001010000000001"
+
+  Scenario: Second failure signal while sessions are held does not release them twice
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF holds 2 active PDU sessions established on the UPF before Recovery Time Stamp "T1"
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the fake UPF sends a PFCP Heartbeat Request with sequence number 79 and the newer Recovery Time Stamp "T1" to the SMF PFCP receiver
+    And the fake UPF starts answering again
+    Then the SMF PFCP association state becomes "ASSOCIATED" within the deadline
+    And the fake AMF management API still has exactly one release request per session
+
+  Scenario: Second failure after re-association does not release an already released session again
+    Given the SMF is associated with the fake UPF with baseline Recovery Time Stamp "T0"
+    And the SMF holds 2 active PDU sessions established on the UPF
+    And the fake UPF has stopped answering and the SMF has detected cause "PEER_NOT_RESPONDING"
+    When the fake UPF starts answering again
+    Then the fake AMF management API receives exactly one release request for each of the 2 PDU sessions
+    When the fake UPF stops answering PFCP Heartbeat Requests
+    Then the SMF logs procedure "PfcpNodeLevelRecovery" with cause "PEER_NOT_RESPONDING"
+    When the fake UPF starts answering again
+    Then the SMF PFCP association state becomes "ASSOCIATED" within the deadline
+    And the fake AMF management API still has exactly one release request per session

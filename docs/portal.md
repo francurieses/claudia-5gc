@@ -9,7 +9,7 @@ observability and the portal) → **http://localhost:8080**.
 | Group | Page | What it does |
 |---|---|---|
 | Overview | Dashboard | KPI cards (NFs online, subscribers, active sessions, 5-minute registration and PDU-session success rates), metric range charts (15 m, 1 h, 6 h, 24 h or custom), NF cards, recent sessions |
-| Data & Config | Subscribers | create / edit / delete subscribers: per-slice DNNs, RFSP override; edits keep the network-managed SQN |
+| Data & Config | Subscribers | create / edit / delete subscribers: per-slice DNNs, RFSP override; edits keep the network-managed SQN; the portal API never returns K or OPc (an empty key field on edit keeps the stored one) |
 | | Network Slices | tabs *Slices* (add/remove S-NSSAI), *DNNs* (add/edit incl. IPv6 prefix), *Session-AMBR* (per slice/DNN, revert, apply to active sessions) |
 | | Policies | URSP templates, per-subscriber policies, apply and push to a UE |
 | Runtime | Services | start / stop / restart NF containers (restarts the PCAP sidecar too) |

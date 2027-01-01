@@ -130,6 +130,10 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = s.httpSrv.Shutdown(shutCtx)
 	}()
 
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if (s.cfg.SBI.TLS.CertFile == "") != (s.cfg.SBI.TLS.KeyFile == "") {
+		return errors.New("bsf: server: cert_file and key_file must both be set")
+	}
 	if s.cfg.SBI.TLS.CertFile != "" {
 		cert, err := tls.LoadX509KeyPair(s.cfg.SBI.TLS.CertFile, s.cfg.SBI.TLS.KeyFile)
 		if err != nil {
@@ -140,7 +144,9 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("bsf: server: load CA: %w", err)
 		}
 		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(caPEM)
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("bsf: server: load CA: no PEM certificate in %q", s.cfg.SBI.TLS.CAFile)
+		}
 
 		tlsCfg := &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -213,12 +219,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 // Ref: TS 29.521 §5.2.2.2
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	ctx := logging.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-Id"))
-	log := logging.NewProcedureLogger(ctx, s.logger, "PcfBindingRegister").With(
+	base := logging.NewProcedureLogger(ctx, s.logger, "PcfBindingRegister").With(
 		"nf", "BSF",
 		"interface", "Nbsf",
 		"direction", "IN",
-		"spec_ref", "TS 29.521 §5.2.2.2",
 	)
+	log := base.With("spec_ref", "TS 29.521 §4.2.2.2")
 
 	peerNF := features.PeerNFTypeFromUserAgent(r.UserAgent(), "PCF")
 	var binding store.PcfBinding
@@ -303,11 +309,29 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Mint a bindingId (UUID).
 	binding.BindingID = uuid.NewString()
 
-	created, ok := s.store.Create(&binding)
-	if !ok {
+	// Replacing the stale binding of a restarted PCF is Rel-19 profile only
+	// (TS 23.527 §6.4.2). A malformed recoveryTime is not rejected; it counts
+	// as absent for that decision.
+	replaceStale := features.SpecLiteral(s.profile)
+	if replaceStale && binding.RecoveryTime != "" {
+		if _, ok := store.ParseRecoveryTime(binding.RecoveryTime); !ok {
+			base.Warn("register: malformed recoveryTime treated as absent",
+				"spec_ref", "TS 29.521 §4.2.2.2",
+				"pcf_id", binding.PcfId,
+				"recovery_time", binding.RecoveryTime,
+			)
+		}
+	}
+
+	res := s.store.Register(&binding, replaceStale)
+	if res.Conflict != "" {
 		// Duplicate binding for this (ipv4Addr, ipDomain) key.
-		log.Warn("register: duplicate binding detected",
+		base.Warn("register: duplicate binding detected",
+			"spec_ref", "TS 29.521 §4.2.2.2, §5.7.3",
 			"result", "REJECT", "cause", "EXISTING_BINDING_INFO_FOUND",
+			"reason", string(res.Conflict),
+			"pcf_id", binding.PcfId,
+			"existing_pcf_id", res.ExistingPcfID,
 			"ipv4_addr", binding.Ipv4Addr,
 			"dnn", binding.Dnn,
 		)
@@ -316,6 +340,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			"a binding already exists for the given address key (TS 29.521 §5.2.2.2.4)")
 		return
 	}
+	created := res.Binding
 
 	// Request accepted: record the negotiation (TS 29.500 §6.6.2).
 	features.LogNegotiation(ctx, s.logger, features.Negotiation{
@@ -334,16 +359,26 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	location := fmt.Sprintf("https://%s/nbsf-management/v1/pcfBindings/%s", fqdn, created.BindingID)
 
-	log.Info("register: PCF binding created",
+	attrs := []any{
 		"binding_id", created.BindingID,
 		"supi", created.Supi,
 		"ipv4_addr", created.Ipv4Addr,
 		"dnn", created.Dnn,
 		"pcf_fqdn", created.PcfFqdn,
 		"result", "OK",
-	)
+	}
+	if res.ReplacedID == "" {
+		log.Info("register: PCF binding created", attrs...)
+		metrics.BSFBindingsActive.Inc()
+	} else {
+		// One record out, one in: the active-bindings gauge does not change.
+		base.Info("register: stale PCF binding replaced", append(attrs,
+			"spec_ref", "TS 23.527 §6.4.2",
+			"pcf_id", created.PcfId,
+			"replaced_binding_id", res.ReplacedID,
+		)...)
+	}
 	metrics.ProcedureTotal.WithLabelValues("BSF", "PcfBindingRegister", "OK").Inc()
-	metrics.BSFBindingsActive.Inc()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Location", location)

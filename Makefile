@@ -1,7 +1,7 @@
 # 5GC Rel-19 — Root Makefile
 # Conventions in CLAUDE.md §7
 
-.PHONY: help all build test lint docker-nfs docker-ran ran-up packetrusher-vendor ran-down mcp-start mcp-e2e up up-obs up-test down pki sync-openapi clean ueransim ueransim-ursp ueransim-no-ursp ueransim-only ueransim-build-only logs-reg ueransim-down ueransim-slices ueransim-slices-down logs-slices test-slices validate-ursp test-ursp-codec ueransim-mod-e2e ursp-e2e qos-mod-e2e nw-session-e2e ueransim-profile-a ueransim-profile-a-down ueransim-all ueransim-all-down ueransim-status ueransim-iperf perf-up perf-down perf-probe perf-baseline perf-ue perf-dn perf-multi-ue perf-bench perf-report handover-test handover-down handover-n2-test handover-n2-down 5gcsa portal portal-build docker-portal full full-down mcp-build mcp-test mcp-docker mcp-up mcp-down release-public release-docs release-leak-test rolling-upgrade-check mixed-release-e2e roaming-e2e
+.PHONY: help all build test lint docker-nfs docker-ran ran-up packetrusher-vendor ran-down mcp-start mcp-e2e up up-obs up-test down pki sync-openapi clean ueransim ueransim-ursp ueransim-no-ursp ueransim-only ueransim-build-only logs-reg ueransim-down ueransim-slices ueransim-slices-down logs-slices test-slices validate-ursp test-ursp-codec ueransim-mod-e2e ursp-e2e qos-mod-e2e nw-session-e2e ueransim-profile-a ueransim-profile-a-down ueransim-all ueransim-all-down ueransim-status ueransim-iperf perf-up perf-down perf-probe perf-baseline perf-ue perf-dn perf-multi-ue perf-bench perf-report handover-test handover-down handover-n2-test handover-n2-down 5gcsa portal portal-build docker-portal full full-down mcp-build mcp-test mcp-docker mcp-up mcp-down release-public release-docs release-leak-test rolling-upgrade-check mixed-release-e2e roaming-e2e load-test soak-test load-test-cleanup ci-lint ci-drift
 
 NFS := nrf amf ausf udm udr smf pcf upf nssf smsf bsf nef lmf sepp
 COMPOSE := docker compose
@@ -187,6 +187,12 @@ pki: ## Generate development PKI (CA + cert per NF)
 sync-openapi: ## Fetch 3GPP OpenAPI YAMLs into specs/3gpp-openapi/<REL>/ [REL=Rel-19|Rel-17]
 	./scripts/sync-openapi.sh $(REL)
 
+ci-lint: ## CI lint gate: golangci-lint on changed lines, all 3 modules; var [BASE=<rev>]
+	./scripts/ci/lint-changed.sh $(BASE)
+
+ci-drift: ## CI OpenAPI gate: missing-mandatory drift against the pinned Rel-19 YAMLs
+	./scripts/ci/openapi-drift.sh
+
 clean: ## Clean binaries and artifacts
 	@for nf in $(NFS); do \
 		$(MAKE) -C nf/$$nf clean; \
@@ -314,6 +320,15 @@ perf-multi-ue: ## Aggregate scaling with N concurrent UEs toward iperf3-dn (rese
 
 perf-bench: ## UERANSIM-bypass UPF load generator (tools/gtpu-bench, perf profile)
 	./scripts/perf/gtpu-bench.sh
+
+load-test: ## Control-plane load: ramp LEVELS="10 100 300 1000" PacketRusher UEs at RATE=20/s (register + PDU session), latency/failures/leftovers verdict (needs up-obs + packetrusher image; restarts smf/upf above 200 UEs)
+	./scripts/perf/cp-load.sh load
+
+soak-test: ## Control-plane soak: SOAK_UES=200 cycling register/idle/service request/Xn+N2 handover for SOAK_MIN=720 minutes, goroutine + memory growth verdict
+	./scripts/perf/cp-load.sh soak
+
+load-test-cleanup: ## Remove everything a killed load-test/soak-test left behind (generator, test subscribers, temporary SMF/UPF config)
+	./scripts/perf/cp-load.sh cleanup
 
 perf-report: ## Summarize a perf run dir into summary.csv/summary.md; RUN=<dir>
 	./scripts/perf/perf-report.sh $(RUN)

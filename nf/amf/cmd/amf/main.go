@@ -27,6 +27,7 @@ import (
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/mgmt"
 	nasmsg "github.com/francurieses/claudia-5gc/nf/amf/internal/nas"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/ngap"
+	"github.com/francurieses/claudia-5gc/nf/amf/internal/overload"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/procedures"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/roaming"
 	amfsbi "github.com/francurieses/claudia-5gc/nf/amf/internal/sbi"
@@ -47,6 +48,13 @@ import (
 
 const nfName = "AMF"
 
+// The NAS handler releases SM contexts through this interface; a sender that
+// stops satisfying it would silently stop releasing them.
+var _ nasmsg.SMContextReleaser = (*NGAPSenderWithSMF)(nil)
+
+// Without it a returning UE would silently keep its pending N2 handover.
+var _ nasmsg.N2ReattachNotifier = (*NGAPSenderWithSMF)(nil)
+
 // NGAPSenderWithSMF wraps NGAP server and SMF client to implement the Sender interface
 // while providing access to SMF for PDU session handling.
 type NGAPSenderWithSMF struct {
@@ -59,6 +67,40 @@ type NGAPSenderWithSMF struct {
 // SendDownlinkNASTransport delegates to NGAP server.
 func (s *NGAPSenderWithSMF) SendDownlinkNASTransport(ue *amfctx.UEContext, nasPDU []byte) error {
 	return s.ngap.SendDownlinkNASTransport(ue, nasPDU)
+}
+
+// Without it a CONFIGURATION UPDATE COMMAND silently loses the Allowed NSSAI on N2.
+var _ nasmsg.AllowedNSSAISender = (*NGAPSenderWithSMF)(nil)
+
+// SendDownlinkNASTransportWithAllowedNSSAI delegates to NGAP server.
+// Ref: TS 38.413 §9.2.5.2
+func (s *NGAPSenderWithSMF) SendDownlinkNASTransportWithAllowedNSSAI(ue *amfctx.UEContext, nasPDU []byte,
+	allowed []amfctx.SNSSAISubscribed) error {
+	return s.ngap.SendDownlinkNASTransportWithAllowedNSSAI(ue, nasPDU, allowed)
+}
+
+// NGAPSenderWithSMF is the N2 side of the am-data refresh: without this
+// assertion a missing method would silently stop the UE-AMBR update.
+var _ nasmsg.SubscriptionN2 = (*NGAPSenderWithSMF)(nil)
+
+// SendUEContextModificationRequest delegates to NGAP server.
+func (s *NGAPSenderWithSMF) SendUEContextModificationRequest(ue *amfctx.UEContext) error {
+	return s.ngap.SendUEContextModificationRequest(ue)
+}
+
+// N2HandoverPending delegates to NGAP server.
+func (s *NGAPSenderWithSMF) N2HandoverPending(ue *amfctx.UEContext) bool {
+	return s.ngap.N2HandoverPending(ue)
+}
+
+// N2ReleasePending delegates to NGAP server.
+func (s *NGAPSenderWithSMF) N2ReleasePending(ue *amfctx.UEContext) bool {
+	return s.ngap.N2ReleasePending(ue)
+}
+
+// N2UEReattached delegates to NGAP server.
+func (s *NGAPSenderWithSMF) N2UEReattached(ctx context.Context, ue *amfctx.UEContext) {
+	s.ngap.N2UEReattached(ctx, ue)
 }
 
 // HasN2Association delegates to NGAP server.
@@ -107,9 +149,9 @@ func (s *NGAPSenderWithSMF) CallSMF(ctx context.Context, supi, dnn string,
 	return smf.CreateSMContext(ctx, supi, dnn, pduSessionID, n1SmMsg, snssai)
 }
 
-// DeleteSMContext calls the SMF DeleteSMContext API.
-func (s *NGAPSenderWithSMF) DeleteSMContext(ctx context.Context, smContextRef string) error {
-	return s.smf.DeleteSMContext(ctx, smContextRef)
+// ReleaseSMContext calls Nsmf_PDUSession_ReleaseSMContext. Ref: TS 29.502 §5.2.2.4
+func (s *NGAPSenderWithSMF) ReleaseSMContext(ctx context.Context, smContextRef string, data nasmsg.SMContextReleaseData) error {
+	return s.smf.ReleaseSMContext(ctx, smContextRef, data)
 }
 
 // NotifyANRelease notifies SMF that the UE went CM-IDLE.
@@ -276,6 +318,12 @@ func main() {
 		profile: relProfile,
 		logger:  logger,
 	}
+	// No SBI listener = no callback to offer (TS 29.502 §6.1.5.2).
+	statusAPIRoot := ""
+	if cfg.SBI.Address != "" {
+		statusAPIRoot = ownAPIRoot(cfg.SBI.APIRoot, cfg.SBI.Address)
+	}
+	smfClient.SetSelf(statusAPIRoot, cfg.PLMN.MCC, cfg.PLMN.MNC, cfg.AMFRegionID, cfg.AMFSetID, cfg.AMFID)
 
 	// ---- Persistent store (PostgreSQL) + cache (Redis) --------------------
 	// Wait for both at startup and exit if one stays down (OPS-002); a
@@ -337,11 +385,11 @@ func main() {
 	// their SM contexts at the SMF first, or every restart orphans an SMF session,
 	// a UPF PFCP session and a UE IP per PDU session. Bounded per call: the SMF may
 	// still be booting and startup must not block on it.
-	// Ref: TS 23.007 §16, TS 29.502 §5.2.2.3.3.
+	// Ref: TS 23.007 §16, TS 29.502 §5.2.2.4.
 	mgr.SetSMContextReleaser(func(ctx context.Context, smContextRef string) error {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		return smfClient.DeleteSMContext(ctx, smContextRef)
+		return releaseSMContextNoCause(ctx, smfClient, logger, smContextRef)
 	})
 	if err := mgr.LoadFromStore(context.Background()); err != nil {
 		logger.Warn("AMF: LoadFromStore failed — starting with empty context", "error", err)
@@ -377,7 +425,7 @@ func main() {
 	// URSP delivery can be turned off with URSP_ENABLED=false (or config
 	// features.ursp_enabled: false) to run the core without URSP — the AMF then
 	// makes no N15 call and sends no UE policy container.
-	// Ref: TS 29.525 §4.2.2.2
+	// Ref: TS 29.525 §4.2.2.1
 	urspEnabled := urspEnabledFromEnv(cfg.Features.URSPEnabled)
 	var pcfClient *HTTPPCFClient
 	if cfg.Peers.PCFAddress != "" && urspEnabled {
@@ -385,11 +433,13 @@ func main() {
 			address: cfg.Peers.PCFAddress,
 			client:  sbiClient,
 		}
+		pcfClient.SetSelf(cfg.NFInstanceID, statusAPIRoot,
+			cfg.PLMN.MCC, cfg.PLMN.MNC, cfg.AMFRegionID, cfg.AMFSetID, cfg.AMFID)
 		regHandler.WithPCF(pcfClient)
 		logger.Info("PCF N15 UE policy delivery enabled",
 			"pcf_addr", cfg.Peers.PCFAddress,
 			"ursp_enabled", true,
-			"spec_ref", "TS 29.525 §4.2.2.2",
+			"spec_ref", "TS 29.525 §4.2.2.1",
 		)
 	} else {
 		logger.Warn("URSP delivery disabled — AMF will not request or deliver UE policies",
@@ -457,8 +507,10 @@ func main() {
 		T3550Secs:          cfg.Timers.T3550Secs,
 		T3560Secs:          cfg.Timers.T3560Secs,
 		T3570Secs:          cfg.Timers.T3570Secs,
+		T3555Secs:          cfg.Timers.T3555Secs,
 	})
 	regHandler.WithTimerStore(timerStore)
+	regHandler.WithAMDataSpecLiteral(features.SpecLiteral(relProfile))
 	// Registration area (TAI list, IEI 0x54) sent in every Registration Accept.
 	// Ref: TS 24.501 §9.11.3.9
 	regHandler.WithServedTACs(cfg.ServedTACs)
@@ -506,6 +558,8 @@ func main() {
 		SetID:    cfg.AMFSetID,
 		AMFID:    cfg.AMFID,
 		SNSSAIs:  amfSNSSAIs,
+		// Served set checked at NG Setup (TS 38.413 §8.7.1.3).
+		ServedTACs: cfg.ServedTACs,
 	}, logger)
 	// Per-gNB release override (already validated in loadConfig).
 	rp, err := ngap.NewRANProfiles(cfg.NGAP.RANProfiles)
@@ -576,6 +630,14 @@ func main() {
 		)
 	}
 
+	overloadCtl, err := newOverloadControl(cfg, logger)
+	if err != nil {
+		logger.Error("invalid overload_control", "error", err)
+		os.Exit(1)
+	}
+	ngapSrv.WithOverloadControl(overloadCtl)
+	nasHandler.WithOverloadControl(overloadCtl)
+
 	// Wire NAS handler back into NGAP server (circular dep resolved via interface)
 	ngapSrv.SetNASHandler(nasHandler)
 	// Panic containment on the per-UE serial queue releases the affected UE.
@@ -632,7 +694,7 @@ func main() {
 	// SM context at the SMF so the UE IP and PFCP session are freed.
 	// Ref: TS 38.413 §8.4.1, TS 23.502 §4.3.2.2.1 step 16
 	ngapSrv.SetPDUSessionSetupFailureHandler(func(ctx context.Context, smContextRef string) {
-		if err := smfClient.DeleteSMContext(ctx, smContextRef); err != nil {
+		if err := releaseSMContextNoCause(ctx, smfClient, logger, smContextRef); err != nil {
 			logger.Error("SMF DeleteSMContext failed for gNB-rejected PDU session",
 				"smContextRef", smContextRef, "error", err)
 		}
@@ -690,7 +752,7 @@ func main() {
 			if sess.SMFInstanceID == "" {
 				continue
 			}
-			if err := smfClient.DeleteSMContext(ctx, sess.SMFInstanceID); err != nil {
+			if err := releaseSMContextNoCause(ctx, smfClient, logger, sess.SMFInstanceID); err != nil {
 				logger.Warn("SMF DeleteSMContext failed on gNB disconnect",
 					"smContextRef", sess.SMFInstanceID,
 					"supi", supi,
@@ -752,7 +814,7 @@ func main() {
 			if !releaseSM || sess.SMFInstanceID == "" {
 				continue
 			}
-			if err := smfClient.DeleteSMContext(ctx, sess.SMFInstanceID); err != nil {
+			if err := releaseSMContextNoCause(ctx, smfClient, logger, sess.SMFInstanceID); err != nil {
 				logger.Warn("SMF DeleteSMContext failed on implicit detach",
 					"smContextRef", sess.SMFInstanceID,
 					"supi", supi,
@@ -803,7 +865,7 @@ func main() {
 	// upCnxState=DEACTIVATED for PSIs in neither list. N2: PREPARING (HANDOVER_REQUIRED ->
 	// PDU_RES_SETUP_REQ) at HANDOVER REQUIRED; HANDOVER_REQ_ACK -> HANDOVER_CMD and
 	// HANDOVER_RES_ALLOC_FAIL at HANDOVER REQUEST ACKNOWLEDGE; hoState COMPLETED after
-	// HANDOVER NOTIFY.
+	// HANDOVER NOTIFY; hoState CANCELLED when the handover is aborted.
 	// Ref: TS 23.502 §4.9.1.2.2 steps 2-7, §4.9.1.3.2 steps 3-12, §4.9.1.3.3
 	ngapSrv.SetPathSwitchHandler(smfClient.UpdatePathSwitch)
 	ngapSrv.SetPathSwitchSetupFailHandler(smfClient.UpdatePathSwitchSetupFail)
@@ -812,6 +874,7 @@ func main() {
 	ngapSrv.SetHandoverRequestAckHandler(smfClient.PrepareHandover)
 	ngapSrv.SetHandoverResAllocFailHandler(smfClient.HandoverResourceAllocationFailed)
 	ngapSrv.SetHandoverCompleteHandler(smfClient.CompleteHandover)
+	ngapSrv.SetHandoverCancelHandler(smfClient.CancelHandover)
 
 	// ---- Start servers -----------------------------------------------------
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -821,6 +884,13 @@ func main() {
 	if nrfBase != "" {
 		nrfClient := nrf.New(nrfBase, httpClient, logger)
 		profile := amfsbi.BuildNFProfile(cfg.NFInstanceID, relProfile, amfsbi.NamfCommunicationCatalog())
+		// Advertise the sbi.api_root address so consumers can reach namf-comm.
+		if err := amfsbi.ApplyAPIRootIdentity(profile, cfg.SBI.APIRoot, cfg.PLMN.MCC, cfg.PLMN.MNC); err != nil {
+			logger.Error("invalid sbi.api_root: registering without an address",
+				"api_root", cfg.SBI.APIRoot, "error", err,
+				"spec_ref", "TS 29.510 §6.1.6.2.2",
+			)
+		}
 		if err := nrfClient.RegisterAndStartHeartbeat(ctx, profile, 45*time.Second); err != nil {
 			logger.Warn("NRF registration failed (continuing without NRF)",
 				"nrf_addr", nrfBase, "error", err,
@@ -848,6 +918,13 @@ func main() {
 		// Wire NGAP paging trigger for N1N2MessageTransfer (CN paging of CM-IDLE UEs).
 		// Ref: TS 23.502 §4.2.3.3 step 4b, TS 38.413 §8.5.1 / §9.2.4.1.
 		sbiSrv.SetPager(ngapSrv)
+		// UE policy delivery: N1 delivery, notifications to the PCF (mTLS) and
+		// the uplink relay. Ref: TS 23.502 §4.2.4.3; TS 29.518 §5.2.2.3.
+		sbiSrv.SetUEPolicyDeliverer(nasHandler)
+		sbiSrv.SetCallbackClient(sbiClient)
+		nasHandler.SetUEPolicyNotifier(sbiSrv)
+		// SM context released by the SMF on its own (TS 29.502 §5.2.2.5.1).
+		sbiSrv.SetSMContextStatusHandler(nasHandler.HandleSMContextStatusNotify)
 		// UDM DeregistrationNotification -> same local deregistration as the
 		// implicit-detach path. Ref: TS 29.503 §5.3.2.2; TS 23.502 §4.2.2.3.3.
 		// The UDM has already removed this AMF's registration, so no UECM DELETE
@@ -867,6 +944,9 @@ func main() {
 			removeUEContext(ctx, ue, releaseSM, false)
 			return nil
 		})
+		// Nudm_SDM ModificationNotification (am-data), rel19 only.
+		// Ref: TS 23.502 §4.5.1; TS 29.503 §5.2.2.5
+		sbiSrv.SetSDMChangeHandler(nasHandler.HandleSDMChange)
 		// Release profile gating supportedFeatures answers. Ref: TS 29.500 §6.6.2.
 		sbiSrv.SetProfile(relProfile)
 		// Wire NGAP location trigger for Namf_Location_ProvideLocationInfo.
@@ -936,61 +1016,21 @@ func main() {
 	})
 
 	// POST /amf/v1/ue-contexts/{supi}/push-policies — trigger UCU for a registered UE.
-	// Fetches fresh URSP rules from PCF and delivers them via ConfigurationUpdateCommand.
+	// Creates a new UE policy association; the policy goes to the UE in DL NAS
+	// TRANSPORT (forwarded from the 201, or pushed by the PCF).
 	// Returns 204 on success, 409 if the UE is CM-IDLE (delivery deferred).
-	// Ref: TS 23.502 §4.2.4, TS 29.525 §4.2.2.2
-	mgmtMux.HandleFunc("POST /amf/v1/ue-contexts/{supi}/push-policies", func(w http.ResponseWriter, r *http.Request) {
-		supi := r.PathValue("supi")
-		if supi == "" {
-			http.Error(w, "supi required", http.StatusBadRequest)
-			return
-		}
-		if pcfClient == nil {
-			if !urspEnabled {
-				http.Error(w, "URSP delivery is disabled (URSP_ENABLED=false)", http.StatusServiceUnavailable)
-				return
-			}
-			http.Error(w, "PCF not configured", http.StatusServiceUnavailable)
-			return
-		}
-		ue, found := mgr.GetBySUPI(supi)
-		if !found {
-			http.Error(w, "UE not found", http.StatusNotFound)
-			return
-		}
-		plmn := cfg.PLMN.MCC + cfg.PLMN.MNC
-		container, polAssoID, err := procedures.FetchUEPolicyContainer(r.Context(), ue, pcfClient, plmn)
-		if errors.Is(err, procedures.ErrNotConnected) {
-			http.Error(w, "UE is CM-IDLE — policy delivery deferred", http.StatusConflict)
-			return
-		}
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if polAssoID != "" {
-			ue.Lock()
-			ue.PolicyAssociationID = polAssoID
-			ue.Unlock()
-		}
-		if len(container) == 0 {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if err := nasHandler.SendUEPolicyContainer(r.Context(), ue, container); errors.Is(err, procedures.ErrNotConnected) {
-			http.Error(w, "UE is CM-IDLE — policy delivery deferred", http.StatusConflict)
-			return
-		} else if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		logger.Info("UE policy delivery (push-policies) triggered",
-			"supi", supi, "pol_asso_id", polAssoID,
-			"procedure", "UEPolicyDelivery",
-			"spec_ref", "TS 23.502 §4.2.4.3",
-		)
-		w.WriteHeader(http.StatusNoContent)
-	})
+	// Ref: TS 23.502 §4.2.4.3, TS 29.525 §4.2.2.1
+	var pushPCF procedures.PCFClient // stays a nil interface when there is no PCF
+	if pcfClient != nil {
+		pushPCF = pcfClient
+	}
+	pushUnavailable := "PCF not configured"
+	if !urspEnabled {
+		pushUnavailable = "URSP delivery is disabled (URSP_ENABLED=false)"
+	}
+	mgmtMux.Handle("POST /amf/v1/ue-contexts/{supi}/push-policies", mgmt.PushPoliciesHandler(
+		mgr.GetBySUPI, pushPCF, nasHandler.SendUEPolicyContainerSerial,
+		cfg.PLMN.MCC+cfg.PLMN.MNC, pushUnavailable, logger))
 
 	// POST /amf/v1/ue-contexts/{supi}/nssaa/{reauth|revoke} — AAA-initiated NSSAA.
 	// Simulates the Nnssaaf re-auth / revocation notification from the AAA-S. Body:
@@ -1269,87 +1309,13 @@ func main() {
 	// implicit detach; runtime only). Ref: TS 24.501 §5.3.7, §10.2.
 	mgmt.RegisterTimerConfig(mgmtMux, timerStore, logger)
 
-	// NW-initiated PDU Session Release: DELETE /amf/v1/ue-contexts/{supi}/pdu-sessions/{psi}
-	// Also handles GET /amf/v1/ue-contexts/ (Go's ServeMux redirects the no-slash
-	// form to this subtree root when a method-less subtree handler exists).
-	mgmtMux.HandleFunc("/amf/v1/ue-contexts/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path[len("/amf/v1/ue-contexts/"):]
-		if path == "" && r.Method == http.MethodGet {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(mgr.ListContexts())
-			return
-		}
-		if r.Method != http.MethodDelete {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// /{supi}/pdu-sessions/{psi}[?cause=]: network-initiated PDU session release
-		// (TS 23.502 §4.3.4.2); parsing and handling live in internal/mgmt.
-		if supi, psiText, ok := mgmt.SplitPDUSessionPath(path); ok {
-			mgmt.HandlePDUSessionRelease(w, r, mgr, nasHandler, supi, psiText, logger)
-			return
-		}
-
-		// Default: NW-initiated Deregistration
-		supi := path
-		if supi == "" {
-			http.Error(w, "supi required", http.StatusBadRequest)
-			return
-		}
-		ue, found := mgr.GetBySUPI(supi)
-		if !found {
-			http.Error(w, "UE not found", http.StatusNotFound)
-			return
-		}
-		// No 5GMM cause + "re-registration required": the UE must come back and
-		// re-fetch its (possibly updated) subscription. A cause like 0x06 (illegal
-		// ME) would invalidate the USIM on the UE (5U3) — TS 24.501 §5.5.2.3.4.
-		if err := nasHandler.SendNetworkDeregistration(r.Context(), ue, 0, 1, true); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		logger.Info("NW-initiated Deregistration triggered",
-			"supi", supi,
-			"procedure", "NetworkDeregistration",
-			"spec_ref", "TS 23.502 §4.2.2.3.3",
-		)
-		w.WriteHeader(http.StatusAccepted)
-	})
-	// GET /amf/v1/ue-contexts/{supi}/nas-keys — return NAS security keys for Wireshark decryption.
-	// DEV-ONLY: never expose this endpoint in production.
-	mgmtMux.HandleFunc("GET /amf/v1/ue-contexts/{supi}/nas-keys", func(w http.ResponseWriter, r *http.Request) {
-		supi := r.PathValue("supi")
-		if supi == "" {
-			http.Error(w, "supi required", http.StatusBadRequest)
-			return
-		}
-		ue, found := mgr.GetBySUPI(supi)
-		if !found {
-			http.Error(w, "UE not found", http.StatusNotFound)
-			return
-		}
-		ue.Lock()
-		sc := ue.SecurityCtx
-		ue.Unlock()
-		if !sc.Active {
-			http.Error(w, "no active security context for this UE", http.StatusConflict)
-			return
-		}
-		algNames := map[byte]string{0: "NEA0 (null)", 1: "NEA1 (SNOW3G)", 2: "NEA2 (AES-CTR)", 3: "NEA3 (ZUC)"}
-		resp := map[string]any{
-			"supi":            supi,
-			"cipher_alg_id":   sc.CipheringAlgID,
-			"cipher_alg_name": algNames[sc.CipheringAlgID],
-			"k_nasenc_hex":    hex.EncodeToString(sc.KNASenc),
-			"k_nasint_hex":    hex.EncodeToString(sc.KNASint),
-			"nas_dl_count":    sc.DownlinkCount,
-			"nas_ul_count":    sc.UplinkCount,
-			"wireshark_hint":  "Edit → Preferences → Protocols → NAS-5GS → enter k_nasenc_hex as the NAS Encryption Key",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	})
+	// Subtree of /amf/v1/ue-contexts/: GET list on the trailing slash (Go's
+	// ServeMux redirects the no-slash form there), DELETE {supi} (NW-initiated
+	// deregistration) and DELETE {supi}/pdu-sessions/{psi} (TS 23.502 §4.3.4.2);
+	// any other sub-path is 404.
+	mgmt.RegisterUESubtree(mgmtMux, mgr, nasHandler, logger)
+	// Dev-only NAS key export, off unless security.expose_nas_keys is set.
+	mgmt.RegisterNASKeys(mgmtMux, mgr, cfg.Security.exposeNASKeys, logger)
 
 	mgmtSrv := &http.Server{Addr: mgmtAddr, Handler: mgmtMux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -1499,12 +1465,22 @@ type Config struct {
 		T3550Secs int `yaml:"t3550_secs"` // REGISTRATION ACCEPT
 		T3560Secs int `yaml:"t3560_secs"` // AUTHENTICATION REQUEST / SECURITY MODE COMMAND
 		T3570Secs int `yaml:"t3570_secs"` // IDENTITY REQUEST
+		T3555Secs int `yaml:"t3555_secs"` // CONFIGURATION UPDATE COMMAND
 	} `yaml:"timers"`
+	// OverloadControl is AMF overload control: OVERLOAD START/STOP and the NAS
+	// congestion back-off. Off unless start_threshold > 0.
+	// Ref: TS 23.501 §5.19.5; docs/procedures/OverloadControl.md §8
+	OverloadControl overload.Config `yaml:"overload_control"`
 	// Security overrides — for dev/debug only.
 	// null_ciphering: true selects NEA0 (if the UE offers EA0; real NIA kept) so NAS PDUs travel in plain text.
 	// NEVER set in production. Ref: TS 33.501 §6.7.2
 	Security struct {
 		NullCiphering bool `yaml:"null_ciphering"`
+		// ExposeNASKeys enables GET /amf/v1/ue-contexts/{supi}/nas-keys on the
+		// unauthenticated mgmt port; a boolean, default false. Env
+		// AMF_EXPOSE_NAS_KEYS overrides it. Never set in production.
+		ExposeNASKeys string `yaml:"expose_nas_keys"`
+		exposeNASKeys bool   `yaml:"-"`
 	} `yaml:"security"`
 	// Features toggles optional behaviours. Overridable by environment variables.
 	Features struct {
@@ -1644,6 +1620,7 @@ func loadConfig(path string) (*Config, error) {
 		{"t3550_secs", &c.Timers.T3550Secs, timercfg.DefaultT3550Secs},
 		{"t3560_secs", &c.Timers.T3560Secs, timercfg.DefaultT3560Secs},
 		{"t3570_secs", &c.Timers.T3570Secs, timercfg.DefaultT3570Secs},
+		{"t3555_secs", &c.Timers.T3555Secs, timercfg.DefaultT3555Secs},
 	} {
 		if *t.v == 0 {
 			*t.v = t.def
@@ -1655,6 +1632,9 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if len(c.ServedTACs) == 0 {
 		c.ServedTACs = []uint32{1}
+	}
+	if err := c.OverloadControl.Validate(); err != nil {
+		return nil, err
 	}
 	mode, err := nasmsg.ResolveIntegrityEnforcement(c.NASSecurity.IntegrityEnforcement)
 	if err != nil {
@@ -1671,6 +1651,11 @@ func loadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	c.NASSecurity.integrityOrderIDs = integOrder
+	expose, err := mgmt.ResolveExposeNASKeys(c.Security.ExposeNASKeys)
+	if err != nil {
+		return nil, err
+	}
+	c.Security.exposeNASKeys = expose
 	return &c, nil
 }
 

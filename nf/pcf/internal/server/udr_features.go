@@ -7,8 +7,8 @@ package server
 //
 // Where the PCF negotiates with the UDR (attribute names as in the OpenAPI):
 //
-//	GET policy-data/{ueId}/ue-policy-set  query supp-feat -> UePolicySet.suppFeat
-//	GET policy-data/{ueId}/sm-data        query supp-feat -> SmPolicyData.suppFeat
+//	GET policy-data/ues/{ueId}/ue-policy-set  query supp-feat -> UePolicySet.suppFeat
+//	GET policy-data/ues/{ueId}/sm-data        query supp-feat -> SmPolicyData.suppFeat
 //
 // Both query parameters are optional in the YAML, so they are sent under the
 // Rel-19 profile only (rel17 keeps the legacy request bytes). PUT sm-data is

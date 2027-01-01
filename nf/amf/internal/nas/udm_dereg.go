@@ -20,6 +20,7 @@ package nasmsg
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -123,9 +124,9 @@ func (h *Handler) runUDMDeregistration(ctx context.Context, ue *amfctx.UEContext
 	switch {
 	case action == UDMDeregEPS:
 		// §4.11.1.3.2 step 15 / §4.11.1.5.3 step 13: PCF terminated, SM contexts kept.
-		h.implicitUDMTeardown(ctx, ue, log, false, "TS 23.502 §4.11.1.5.3 step 13")
+		h.implicitUDMTeardown(ctx, ue, log, false, reason, "TS 23.502 §4.11.1.5.3 step 13")
 	case !connected:
-		h.implicitUDMTeardown(ctx, ue, log, true, "TS 23.502 §4.2.2.3.3 step 2 (implicit)")
+		h.implicitUDMTeardown(ctx, ue, log, true, reason, "TS 23.502 §4.2.2.3.3 step 2 (implicit)")
 	case state == amfctx.GMMDeregisteredInitiated:
 		// A network-initiated de-registration is already in flight (e.g. NSSAA #62):
 		// let it finish, but without the UECM DELETE; release the sessions now.
@@ -135,7 +136,7 @@ func (h *Handler) runUDMDeregistration(ctx context.Context, ue *amfctx.UEContext
 		if !h.reg.NSSAASpecLiteral() && !ue.DeregTimerRunning() {
 			h.armUDMDeregGuard(ue, &nas.DeregistrationRequestNW{AccessType: procedures.AccessType3GPP})
 		}
-		h.releaseUDMResources(ctx, ue, log, true)
+		h.releaseUDMResources(ctx, ue, log, true, reason)
 		log.Info("UDM deregistration joined the de-registration already in progress",
 			"interface", "Nudm", "direction", "IN", "result", "OK",
 			"spec_ref", "TS 23.502 §4.2.2.3.3 step 2")
@@ -160,14 +161,14 @@ func (h *Handler) explicitUDMDeregistration(ctx context.Context, ue *amfctx.UECo
 			"interface", "N1", "direction", "OUT", "result", "FAILURE", "error", err,
 			"spec_ref", "TS 24.501 §5.5.2.3.5 b)")
 		metrics.ProcedureTotal.WithLabelValues("AMF", "NetworkDeregistration", "FAILURE").Inc()
-		h.implicitUDMTeardown(ctx, ue, log, true, "TS 24.501 §5.5.2.3.5 b)")
+		h.implicitUDMTeardown(ctx, ue, log, true, reason, "TS 24.501 §5.5.2.3.5 b)")
 		return
 	}
 	if !h.reg.NSSAASpecLiteral() {
 		h.armUDMDeregGuard(ue, req)
 	}
 	// §5.5.2.3.1: SM release + PCF termination precede the ACCEPT (steps 4, 5, 5a).
-	h.releaseUDMResources(ctx, ue, log, true)
+	h.releaseUDMResources(ctx, ue, log, true, reason)
 	metrics.ProcedureTotal.WithLabelValues("AMF", "NetworkDeregistration", "OK").Inc()
 	log.Info("UDM-triggered DEREGISTRATION REQUEST sent - awaiting UE accept",
 		"interface", "N1", "direction", "OUT", "result", "OK", "rereg_required", req.ReregistrationRequired,
@@ -190,10 +191,10 @@ func (h *Handler) armUDMDeregGuard(ue *amfctx.UEContext, req *nas.Deregistration
 
 // releaseUDMResources runs steps 3-5a: SDM unsubscribe, SM contexts (releaseSM),
 // PCF AM + UE policy. Each is best-effort and idempotent.
-func (h *Handler) releaseUDMResources(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, releaseSM bool) {
+func (h *Handler) releaseUDMResources(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, releaseSM bool, reason string) {
 	h.reg.UnsubscribeSDMOf(ctx, ue)
 	if releaseSM {
-		h.releaseSMContexts(ctx, ue, log, "UDM deregistration")
+		h.releaseSMContexts(ctx, ue, log, "UDM deregistration", udmSMReleaseData(reason))
 	}
 	h.releasePCFAssociations(ctx, ue, log)
 }
@@ -203,8 +204,8 @@ func (h *Handler) releaseUDMResources(ctx context.Context, ue *amfctx.UEContext,
 // CM-CONNECTED (any releaseSM value, incl. 5GS to EPS mobility) the N2 release is
 // sent so the gNB UE context is not orphaned. No UECM DELETE. Ref: TS 23.502 §4.2.2.3.3 step 2
 // ("explicit or implicit"), §4.11.1.5.3 step 13
-func (h *Handler) implicitUDMTeardown(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, releaseSM bool, specRef string) {
-	h.releaseUDMResources(ctx, ue, log, releaseSM)
+func (h *Handler) implicitUDMTeardown(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, releaseSM bool, reason, specRef string) {
+	h.releaseUDMResources(ctx, ue, log, releaseSM, reason)
 	ue.Lock()
 	ue.TransitionToLocked(amfctx.GMMDeregistered)
 	connected := ue.CMState == amfctx.CMConnected
@@ -224,12 +225,20 @@ func (h *Handler) implicitUDMTeardown(ctx context.Context, ue *amfctx.UEContext,
 		"interface", "Nudm", "direction", "IN", "result", "OK", "spec_ref", specRef)
 }
 
+// udmSMReleaseData selects the Nsmf Cause of a UDM-triggered de-registration:
+// only a withdrawn subscription states a subscription change.
+// Ref: TS 29.502 Table 6.1.6.3.8-1; TS 29.503 §6.2.6.3.3 (DeregistrationReason)
+func udmSMReleaseData(reason string) SMContextReleaseData {
+	if reason == DeregReasonSubscriptionWithdrawn {
+		return SMContextReleaseData{Cause: SMReleaseCauseSubscriptionChange}
+	}
+	return SMContextReleaseData{}
+}
+
 // releaseSMContexts releases every PDU session's SM context at the SMF (when the
 // sender can) and empties the session map. Idempotent.
-func (h *Handler) releaseSMContexts(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, what string) {
-	smfDel, canDel := h.sender.(interface {
-		DeleteSMContext(ctx context.Context, smContextRef string) error
-	})
+func (h *Handler) releaseSMContexts(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger, what string, data SMContextReleaseData) {
+	smfDel, canDel := h.sender.(SMContextReleaser)
 	ue.Lock()
 	sessions := make(map[uint8]*amfctx.PDUSession, len(ue.PDUSessions))
 	for k, v := range ue.PDUSessions {
@@ -239,7 +248,11 @@ func (h *Handler) releaseSMContexts(ctx context.Context, ue *amfctx.UEContext, l
 
 	for _, sess := range sessions {
 		if sess.SMFInstanceID != "" && canDel {
-			if err := smfDel.DeleteSMContext(ctx, sess.SMFInstanceID); err != nil {
+			err := smfDel.ReleaseSMContext(ctx, sess.SMFInstanceID, data)
+			if errors.Is(err, ErrSMContextNotFound) {
+				h.logSMContextAlreadyReleased(ctx, "NetworkDeregistration", ue.SUPI, ue.AMFUENGAPId,
+					sess.SMFInstanceID, sess.PDUSessionID)
+			} else if err != nil {
 				log.Warn("SMF DeleteSMContext failed during "+what,
 					"interface", "Nsmf", "direction", "OUT", "spec_ref", "TS 23.502 §4.2.2.3.3 step 4",
 					"smContextRef", sess.SMFInstanceID, "error", err)
@@ -252,9 +265,10 @@ func (h *Handler) releaseSMContexts(ctx context.Context, ue *amfctx.UEContext, l
 }
 
 // releasePCFAssociations terminates the AM and UE policy associations at the PCF
-// and clears their ids (non-fatal, idempotent). Ref: TS 23.502 §4.2.2.3.2
+// and clears their ids unless a newer one replaced them (non-fatal, idempotent). Ref: TS 23.502 §4.2.2.3.2
 // steps 6, 6a (reused by §4.2.2.3.3 steps 5, 5a)
 func (h *Handler) releasePCFAssociations(ctx context.Context, ue *amfctx.UEContext, log *slog.Logger) {
+	ue.MarkUEPolicyAssocReleased() // also with no id yet: a Create may be in flight
 	ue.Lock()
 	amID, polID := ue.AMPolicyAssocID, ue.PolicyAssociationID
 	ue.Unlock()
@@ -265,7 +279,9 @@ func (h *Handler) releasePCFAssociations(ctx context.Context, ue *amfctx.UEConte
 				"am_pol_asso_id", amID, "spec_ref", "TS 23.502 §4.2.2.3.3 step 5")
 		}
 		ue.Lock()
-		ue.AMPolicyAssocID = ""
+		if ue.AMPolicyAssocID == amID {
+			ue.AMPolicyAssocID = ""
+		}
 		ue.Unlock()
 	}
 	if polID != "" {
@@ -275,7 +291,9 @@ func (h *Handler) releasePCFAssociations(ctx context.Context, ue *amfctx.UEConte
 				"pol_asso_id", polID, "spec_ref", "TS 23.502 §4.2.2.3.3 step 5a")
 		}
 		ue.Lock()
-		ue.PolicyAssociationID = ""
+		if ue.PolicyAssociationID == polID {
+			ue.PolicyAssociationID = ""
+		}
 		ue.Unlock()
 	}
 }

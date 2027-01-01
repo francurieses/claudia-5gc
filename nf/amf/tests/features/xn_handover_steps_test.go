@@ -549,7 +549,7 @@ func (w *xnWorld) allowedNSSAI() ([][2]string, error) {
 func initXnHandoverSteps(sc *godog.ScenarioContext) {
 	w := &xnW
 	sc.Before(func(ctx context.Context, s *godog.Scenario) (context.Context, error) {
-		w.reset(strings.HasSuffix(s.Uri, "xn_handover.feature") || strings.HasSuffix(s.Uri, "handover_smf_leg.feature"))
+		w.reset(strings.HasSuffix(s.Uri, "xn_handover.feature") || strings.HasSuffix(s.Uri, "handover_smf_leg.feature") || strings.HasSuffix(s.Uri, abortFeature) || strings.HasSuffix(s.Uri, reattachFeature))
 		return ctx, nil
 	})
 
@@ -584,6 +584,10 @@ func initXnHandoverSteps(sc *godog.ScenarioContext) {
 			return nil
 		})
 	sc.Step(`^target gNB "([^"]+)" completed NG Setup with the AMF$`, func(name string) error {
+		if w.tgt != nil {
+			abW.addSecondTarget(name) // AMF-013: second target of a superseding handover
+			return nil
+		}
 		w.tgt = w.newGNB(name, 2, w.tgtLn, w.tgtAddr)
 		w.srv.CompleteNGSetupForTest(w.tgt)
 		return nil
@@ -896,8 +900,12 @@ func initXnHandoverSteps(sc *godog.ScenarioContext) {
 		if w.ue.RANUENGAPId != int64(ranID) {
 			return fmt.Errorf("UE RAN UE NGAP ID = %d, want %d", w.ue.RANUENGAPId, ranID)
 		}
-		if name != w.tgt.Name || w.ue.GNBAddr != w.tgtAddr {
-			return fmt.Errorf("UE GNBAddr = %q, want %q (%s)", w.ue.GNBAddr, w.tgtAddr, name)
+		g, err := abW.gnb(name)
+		if err != nil {
+			return err
+		}
+		if w.ue.GNBAddr != g.addr {
+			return fmt.Errorf("UE GNBAddr = %q, want %q (%s)", w.ue.GNBAddr, g.addr, name)
 		}
 		return nil
 	})
@@ -962,7 +970,11 @@ func initXnHandoverSteps(sc *godog.ScenarioContext) {
 	})
 	sc.Step(`^the failure is logged with result "([^"]+)"$`, func(result string) error { return xnFailureLogged(result, "") })
 	sc.Step(`^the failure is logged with level ERROR$`, func() error {
-		r, ok := w.logs.find("PathSwitchRequestFailure")
+		msg := "PathSwitchRequestFailure"
+		if hoW.abort {
+			msg = "HandoverCommand send to source gNB failed" // AMF-013 T4
+		}
+		r, ok := w.logs.find(msg)
 		if !ok || r.level != slog.LevelError {
 			return fmt.Errorf("failure log missing or level %v, want ERROR", r.level)
 		}

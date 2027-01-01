@@ -597,31 +597,35 @@ func splitNonEmpty(s string) []string {
 	return r
 }
 
+// loadTLSConfig builds the SBI server TLS configuration: mutual TLS, every
+// client must present a certificate signed by ca_file. Returns nil only when
+// neither cert nor key is configured (H2C, dev/test); an incomplete pair or an
+// unusable ca_file is an error. Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
 func loadTLSConfig(cfg config.TLS) (*tls.Config, error) {
-	if cfg.CertFile == "" || cfg.KeyFile == "" {
+	if cfg.CertFile == "" && cfg.KeyFile == "" {
 		return nil, nil // no TLS; caller will use H2C
+	}
+	if cfg.CertFile == "" || cfg.KeyFile == "" {
+		return nil, errors.New("cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load TLS cert: %w", err)
+	}
+	caData, err := os.ReadFile(cfg.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("read CA cert: %w", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caData) {
+		return nil, fmt.Errorf("no certs found in CA file %q", cfg.CAFile)
 	}
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
-	}
-	if cfg.CAFile != "" {
-		caData, err := os.ReadFile(cfg.CAFile)
-		if err != nil {
-			return nil, fmt.Errorf("read CA cert: %w", err)
-		}
-		caPool := x509.NewCertPool()
-		if !caPool.AppendCertsFromPEM(caData) {
-			return nil, fmt.Errorf("no certs found in CA file %s", cfg.CAFile)
-		}
-		// Require and verify client certificates (mutual TLS — TS 33.501 §13).
-		tlsCfg.ClientCAs = caPool
-		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 	if path := os.Getenv("SSLKEYLOGFILE"); path != "" {
 		if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {

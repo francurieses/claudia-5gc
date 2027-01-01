@@ -94,6 +94,8 @@ func hoRadioCause(name string) (aper.Enumerated, error) {
 		"unknown-PDU-session-ID": ngapType.CauseRadioNetworkPresentUnknownPDUSessionID,
 		"successful-handover":    ngapType.CauseRadioNetworkPresentSuccessfulHandover,
 		"ho-failure-in-target-5GC-ngran-node-or-target-system": ngapType.CauseRadioNetworkPresentHoFailureInTarget5GCNgranNodeOrTargetSystem,
+		"radio-resources-not-available":                        ngapType.CauseRadioNetworkPresentRadioResourcesNotAvailable,
+		"handover-cancelled":                                   ngapType.CauseRadioNetworkPresentHandoverCancelled,
 	}
 	v, ok := m[name]
 	if !ok {
@@ -226,11 +228,15 @@ func (w *hoWorld) captureHO() {
 // newRequired prepares a HANDOVER REQUIRED from the source gNB towards target listing psis.
 func (w *hoWorld) newRequired(target string, psis []uint8, withTransfers bool) (*amfngap.HandoverRequiredMsg, error) {
 	x := &xnW
-	if x.tgt == nil || x.tgt.Name != target {
+	tgt := x.tgt
+	if abW.second != nil && abW.second.ctx.Name == target {
+		tgt = abW.second.ctx
+	}
+	if tgt == nil || tgt.Name != target {
 		return nil, fmt.Errorf("target gNB %q unknown", target)
 	}
 	req := &amfngap.HandoverRequiredMsg{
-		AMFUENGAPId: x.amfID, RANUENGAPId: x.ranOld, TargetGlobalRANNodeID: x.tgt.GlobalGNBID,
+		AMFUENGAPId: x.amfID, RANUENGAPId: x.ranOld, TargetGlobalRANNodeID: tgt.GlobalGNBID,
 		SourceToTargetTransparentContainer: []byte{9},
 		Target: amfngap.HOTargetID{
 			Node: amfngap.NewGlobalGNBForTest("001", "01", 0x123456, 24),
@@ -257,8 +263,10 @@ func (w *hoWorld) runRequired(req *amfngap.HandoverRequiredMsg) error {
 	if req == nil {
 		return fmt.Errorf("no HANDOVER REQUIRED prepared")
 	}
-	x.srcLn.reset()
-	x.tgtLn.reset()
+	if !w.abort { // AMF-013 asserts every message since the scenario start
+		x.srcLn.reset()
+		x.tgtLn.reset()
+	}
 	start := time.Now()
 	if w.fake != nil && w.fake.hasAnyBlock() {
 		x.srv.StartHandoverRequiredForTest(w.ctx(), x.src, req)
@@ -416,7 +424,10 @@ func initHandoverN2LegSteps(sc *godog.ScenarioContext) {
 		})
 	sc.Step(`^the target gNB sends a HANDOVER NOTIFY for the UE$`, func() error {
 		x := &xnW
-		notify := &amfngap.HandoverNotifyMsg{AMFUENGAPId: x.amfID, RANUENGAPId: 7}
+		notify := &amfngap.HandoverNotifyMsg{AMFUENGAPId: x.amfID, RANUENGAPId: hoAckRAN}
+		if w.abort {
+			notify.RANUENGAPId = abW.ackRAN // the RAN UE NGAP ID the target acknowledged with
+		}
 		if w.fake != nil && w.fake.hasAnyBlock() {
 			// The COMPLETED answer is held: the handler waits for it, so it runs in a goroutine and
 			// the scenario observes the UE CONTEXT RELEASE COMMAND while it is still waiting.

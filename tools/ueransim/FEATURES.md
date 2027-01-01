@@ -151,8 +151,29 @@ UE side: a serving-cell MIB turning barred is treated as radio link failure (sim
 Mobility Registration Update with cause CONNECTION_RECOVERY (TS 24.501 §5.5.1.3.2 item f)) sent once a suitable
 cell is camped again; the restarted AMF answers REGISTRATION REJECT #10 for the unknown 5G-GUTI, the stock UE
 goes 5GMM-DEREGISTERED (§5.5.1.3.5) and runs Initial Registration. Limitation: an idle UE at the time of the
-loss does not re-register on its own (waits for T3512 or uplink data). Design:
-`docs/procedures/NgSetupRecovery.md`. Live validation pending: `SERVICES=amf make services-restart-check`.
+loss does not re-register on its own (waits for T3512 or uplink data; with uplink data it recovers through
+SERVICE REJECT #9). Recovery takes about 10 s (T3511), because the UE sends the first Initial Registration before
+the rejected connection is released. Design: `docs/procedures/NgSetupRecovery.md`. Live validated 2026-12-26 with
+patches 0101 and 0120: `SERVICES=amf make services-restart-check`.
+
+### Patch 0101 — gNB survives SCTP association loss (gNB)
+When the restarted AMF aborted an association it no longer knew (the gNB had sent uplink on it), the receiver
+thread got ENOTCONN and threw uncaught: `nr-gnb` exited (code 133) and never reconnected. The error is now caught,
+the loss is reported and the reconnect of patch 0100 runs; a failed send is logged (`Message dropped for client
+id ...`) and dropped; SIGPIPE is ignored.
+
+### Patch 0120 — UE local PDU session release after cause #9 / #10 (UE)
+On REGISTRATION REJECT (mobility update) or SERVICE REJECT with cause #9 or #10 the UE releases its established
+non-emergency PDU sessions locally and establishes the configured ones again after the new Initial Registration
+(TS 24.501 §5.5.1.3.5, §5.6.1.5, §5.1.3.2.1.2.2; the TS has no literal "release sessions" sentence for these
+causes). Limitation: sessions in PDU SESSION ACTIVE PENDING are not released.
+
+### Patch 0130 — URSP DNN traffic descriptor (UE)
+The UE decodes the DNN traffic descriptor component (TS 24.526 §5.2, type
+`0x88`), which it previously rejected together with the whole UE policy.
+`ursp-show` prints it as `dnn=<name>`, and `ursp-match` / `ursp-establish` select
+a rule whose DNN component equals the target (case-insensitive).
+**No new commands.**
 
 ---
 

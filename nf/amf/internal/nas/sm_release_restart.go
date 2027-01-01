@@ -122,6 +122,7 @@ func (h *Handler) startPendingSMRelease(ctx context.Context, ue *amfctx.UEContex
 // pagingGuardExpired releases psi locally when the UE never answered paging.
 // Ref: TS 24.501 §5.6.1.4 (PDU session status synchronisation on next contact).
 func (h *Handler) pagingGuardExpired(ctx context.Context, ue *amfctx.UEContext, psi uint8) {
+	cause, _ := ue.PendingSMReleaseCause(psi) // read before the entry is cleared
 	if !ue.ClearPendingSMRelease(psi) {
 		return // the UE answered (or the context went away) meanwhile
 	}
@@ -131,13 +132,13 @@ func (h *Handler) pagingGuardExpired(ctx context.Context, ue *amfctx.UEContext, 
 		"supi", ue.SUPI, "amf_ue_ngap_id", ue.AMFUENGAPId, "pdu_session_id", psi,
 		"result", "FAILURE", "cause", "paging_guard_expired",
 		"spec_ref", "TS 23.502 §4.3.4.2 step 4; TS 24.501 §5.6.1.4")
-	h.releaseLocally(ctx, ue, psi, "PAGING_GUARD_EXPIRY")
+	h.releaseLocally(ctx, ue, psi, cause, "PAGING_GUARD_EXPIRY")
 }
 
 // releaseLocally removes psi without any N1/N2 signalling: the SM context is
 // released at the SMF (best effort) and the PDU session leaves the UE context.
 // It reuses the completion path of the NW release, which makes it idempotent.
-func (h *Handler) releaseLocally(ctx context.Context, ue *amfctx.UEContext, psi uint8, reason string) {
+func (h *Handler) releaseLocally(ctx context.Context, ue *amfctx.UEContext, psi, cause uint8, reason string) {
 	ue.Lock()
 	sess, ok := ue.PDUSessions[psi]
 	ref := ""
@@ -149,7 +150,7 @@ func (h *Handler) releaseLocally(ctx context.Context, ue *amfctx.UEContext, psi 
 		return
 	}
 	key := pendingReleaseKey(ue.AMFUENGAPId, psi)
-	h.pendingRelease.LoadOrStore(key, &pendingReleaseState{smContextRef: ref})
+	h.pendingRelease.LoadOrStore(key, &pendingReleaseState{smContextRef: ref, cause5GSM: cause})
 	h.completeNetworkPDUSessionRelease(ctx, ue, psi, reason)
 }
 
@@ -158,6 +159,7 @@ func (h *Handler) releaseLocally(ctx context.Context, ue *amfctx.UEContext, psi 
 func (h *Handler) dropPendingReleases(ue *amfctx.UEContext, psis []uint8) {
 	ue.ClearAllPendingSMReleases()
 	for _, psi := range psis {
+		h.releaseSBICause.Delete(pendingReleaseKey(ue.AMFUENGAPId, psi))
 		if v, ok := h.pendingRelease.LoadAndDelete(pendingReleaseKey(ue.AMFUENGAPId, psi)); ok {
 			if g := v.(*pendingReleaseState).guard; g != nil {
 				g.Stop()
@@ -200,7 +202,7 @@ func (h *Handler) sendQueuedRelease(ctx context.Context, ue *amfctx.UEContext, p
 	}
 	// Claim the in-flight slot atomically before sending: two paths must never
 	// both send a Release Command for the same PSI.
-	if !h.armReleaseGuard(ctx, ue, p.PSI, sess.SMFInstanceID, log) {
+	if !h.armReleaseGuard(ctx, ue, p.PSI, sess.SMFInstanceID, p.Cause, log) {
 		ue.ClearPendingSMRelease(p.PSI)
 		return
 	}
@@ -219,7 +221,7 @@ func (h *Handler) sendQueuedRelease(ctx context.Context, ue *amfctx.UEContext, p
 				g.Stop() // undo the claim; releaseLocally re-registers its own
 			}
 		}
-		h.releaseLocally(ctx, ue, p.PSI, "RELEASE_COMMAND_SEND_FAILED")
+		h.releaseLocally(ctx, ue, p.PSI, p.Cause, "RELEASE_COMMAND_SEND_FAILED")
 		return
 	}
 	ue.ClearPendingSMRelease(p.PSI) // the pendingRelease entry now owns idempotency
@@ -251,9 +253,9 @@ func (h *Handler) buildReleaseCommandPDU(ue *amfctx.UEContext, psi, cause uint8)
 // LoadOrStore and returns false (nothing armed) when a release is already in
 // flight for the PSI.
 // Ref: TS 24.501 §10.3 (T3592), TS 23.502 §4.3.4.2.
-func (h *Handler) armReleaseGuard(ctx context.Context, ue *amfctx.UEContext, psi uint8, smRef string, log *slog.Logger) bool {
+func (h *Handler) armReleaseGuard(ctx context.Context, ue *amfctx.UEContext, psi uint8, smRef string, cause uint8, log *slog.Logger) bool {
 	detached := context.WithoutCancel(ctx)
-	st := &pendingReleaseState{smContextRef: smRef}
+	st := &pendingReleaseState{smContextRef: smRef, cause5GSM: cause}
 	st.guard = time.AfterFunc(h.releaseGuard(), func() {
 		log.Warn("PDU Session Release Complete not received before T3592 - releasing SM context anyway",
 			"spec_ref", "TS 24.501 §10.3")

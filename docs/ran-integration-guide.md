@@ -297,21 +297,8 @@ The UDR seeds subscribers on startup using the `UE_COUNT` environment variable
 
 ### Adding real subscribers
 
-Use the management portal at `http://<server>:8080` → **Subscribers** → **Add Subscriber**, or
-call the UDR API directly:
-
-```bash
-curl -X POST http://localhost:8005/nudr-dr/v2/subscription-data/<SUPI>/authentication-data \
-  -H "Content-Type: application/json" \
-  -d '{
-    "supi": "imsi-<MCC><MNC><MSIN>",
-    "k": "<K-hex>",
-    "opc": "<OPc-hex>",
-    "sqn": "000000000001",
-    "amf": "8000",
-    "auth_management_field": "8000"
-  }'
-```
+Use the management portal at `http://<server>:8080` → **Subscribers** → **Add Subscriber**
+and enter the SUPI (`imsi-<MCC><MNC><MSIN>`), K, OPc, SQN and AMF field.
 
 ### SUCI Profile A (X25519 ECIES, TS 33.501 §6.12)
 

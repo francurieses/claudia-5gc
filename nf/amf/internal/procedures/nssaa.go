@@ -166,6 +166,46 @@ func (h *RegistrationHandler) SplitPendingNSSAA(ue *amfctx.UEContext) {
 	}
 }
 
+// DropNSSAAForUnsupportedUE forgets, under rel19, the NSSAA state of a UE that
+// does not (or no longer) support NSSAA: queued and PENDING slices, and the
+// running exchange with its T3575. Such a UE must not be sent a COMMAND, nor be
+// told that a slice is pending. S-NSSAIs already authorized stay as they are.
+// Reports whether there was state to drop. Runs on the UE's serial queue; the
+// caller does not hold the UE lock. rel17 state is left untouched.
+// Ref: TS 23.501 §5.15.10; TS 24.501 §5.4.7.1
+func (h *RegistrationHandler) DropNSSAAForUnsupportedUE(ue *amfctx.UEContext) bool {
+	if h.nssaa == nil || !h.nssaaSpec || ueSupportsNSSAA(ue) {
+		return false
+	}
+	ue.StopNSSAATimer()
+	ue.Lock()
+	defer ue.Unlock()
+	if ue.NSSAAInProgress != nil {
+		h.logOrphanedAuthCtx(ue, *ue.NSSAAInProgress, "UE does not support NSSAA")
+	}
+	dropped := len(ue.PendingNSSAA) > 0 || len(ue.NSSAAPendingStatus) > 0 || ue.NSSAAInProgress != nil
+	ue.PendingNSSAA = nil
+	ue.NSSAAPendingStatus = nil
+	ue.NSSAAPendingAt = nil
+	ue.NSSAAInProgress = nil
+	ue.NSSAAResultsChanged = false // the Registration Accept carries the up-to-date NSSAIs
+	resetNSSAAExchange(ue)
+	if dropped {
+		h.logger.Info("UE does not support NSSAA - pending NSSAA dropped",
+			"procedure", "NSSAA", "supi", ue.SUPI, "interface", "N1", "direction", "IN",
+			"result", "OK", "spec_ref", "TS 23.501 §5.15.10; TS 24.501 §5.4.7.1")
+	}
+	return dropped
+}
+
+// ueDeclinesNSSAA reports a stored 5GMM capability that says NSSAA is not
+// supported. It is the last guard before signalling: an absent IE is handled by
+// the registration paths (restrictNSSAAForUnsupportedUE, DropNSSAAForUnsupportedUE).
+// Ref: TS 24.501 §9.11.3.1
+func ueDeclinesNSSAA(ue *amfctx.UEContext) bool {
+	return ue.Capability5GMM != nil && !ue.Capability5GMM.NSSAA
+}
+
 // StartNSSAA pops the first pending slice and produces the NETWORK SLICE-SPECIFIC
 // AUTHENTICATION COMMAND (EAP-Request/Identity). Returns (nil, false) when there is
 // nothing to authenticate. The caller sends the COMMAND on N1.
@@ -173,6 +213,9 @@ func (h *RegistrationHandler) SplitPendingNSSAA(ue *amfctx.UEContext) {
 func (h *RegistrationHandler) StartNSSAA(_ context.Context, ue *amfctx.UEContext) (*nas.NSSAAuthCommand, bool) {
 	if h.nssaa == nil || len(ue.PendingNSSAA) == 0 {
 		return nil, false
+	}
+	if h.nssaaSpec && ueDeclinesNSSAA(ue) {
+		return nil, false // TS 23.501 §5.15.10
 	}
 	if h.nssaaSpec && ue.NSSAAInProgress != nil {
 		return nil, false // one exchange at a time: the running one finishes first
@@ -401,6 +444,10 @@ func allowableDefaultNSSAI(ue *amfctx.UEContext) []amfctx.SNSSAISubscribed {
 // Ref: TS 24.501 §9.11.3.37
 const maxAllowedSNSSAIs = 8
 
+// maxPendingNSSAI is the maximum number of S-NSSAIs in the Pending NSSAI IE.
+// Ref: TS 24.501 §4.6.2.2, §9.11.3.37
+const maxPendingNSSAI = 16
+
 // advanceNSSAAQueue starts the next queued slice or, when the queue is drained,
 // decides whether the caller shall send the CONFIGURATION UPDATE COMMAND.
 //
@@ -560,7 +607,8 @@ func (h *RegistrationHandler) AbortNSSAA(ue *amfctx.UEContext, cause error) *NSS
 // signalling and the minimum interval an implementation choice.
 // Ref: TS 23.502 §4.2.9.2
 func (h *RegistrationHandler) RetryPendingNSSAA(ue *amfctx.UEContext) bool {
-	if !h.nssaaSpec || h.nssaa == nil || ue.NSSAAInProgress != nil || len(ue.NSSAAPendingStatus) == 0 {
+	if !h.nssaaSpec || h.nssaa == nil || ueDeclinesNSSAA(ue) ||
+		ue.NSSAAInProgress != nil || len(ue.NSSAAPendingStatus) == 0 {
 		return false
 	}
 	now := time.Now()
@@ -744,8 +792,19 @@ func (h *RegistrationHandler) applyNSSAAAcceptIEs(ra *nas.RegistrationAccept, ue
 		add([]amfctx.SNSSAISubscribed{*ue.NSSAAInProgress})
 	}
 	add(ue.NSSAAPendingStatus)
+	if len(pending) > maxPendingNSSAI {
+		// What is not announced must not be authenticated either.
+		for _, s := range pending[maxPendingNSSAI:] {
+			ue.PendingNSSAA = dropSlice(ue.PendingNSSAA, s)
+			ue.NSSAAPendingStatus = dropSlice(ue.NSSAAPendingStatus, s)
+		}
+		h.logger.Warn("Pending NSSAI exceeds the maximum - excess S-NSSAIs dropped",
+			"procedure", "NSSAA", "supi", ue.SUPI, "count", len(pending), "max", maxPendingNSSAI,
+			"spec_ref", "TS 24.501 §4.6.2.2, §9.11.3.37")
+		pending = pending[:maxPendingNSSAI]
+	}
 	if len(pending) > 0 {
-		n := buildAllowedNSSAI(pending)
+		n := toNASNSSAI(pending)
 		ra.PendingNSSAI = &n
 	}
 	rejectedIE := h.setAcceptRejectedNSSAI(ra, ue, true)

@@ -52,6 +52,9 @@ type ErrRejectCause struct {
 	SpecRef string
 	// Err is the underlying failure; may be nil.
 	Err error
+	// Procedure is the CamelCase procedure name for logs (e.g.
+	// MobilityRegistrationUpdate); empty means InitialRegistration.
+	Procedure string
 }
 
 // Error implements error.

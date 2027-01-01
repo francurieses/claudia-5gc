@@ -264,12 +264,69 @@ type Snssai struct {
 
 // ---- Namf_Communication_N1N2MessageTransfer (TS 29.518 §6.1.6.2.x) ----------
 
-// N1N2 transfer result causes. Ref: TS 29.518 §6.1.6.3.x (N1N2MessageTransferCause).
+// N1N2 transfer result causes. Ref: TS 29.518 §6.1.6.3.6 (N1N2MessageTransferCause).
 const (
 	CauseN1N2TransferInitiated = "N1_N2_TRANSFER_INITIATED"
 	CauseAttemptingToReachUE   = "ATTEMPTING_TO_REACH_UE"
 	CauseUENotReachable        = "UE_NOT_REACHABLE"
 )
+
+// N1N2MessageTransfer application errors. Ref: TS 29.518 Table 6.1.7.3-1.
+const (
+	CauseRegistrationOngoing   = "TEMPORARY_REJECT_REGISTRATION_ONGOING"
+	CauseHigherPriorityOngoing = "HIGHER_PRIORITY_REQUEST_ONGOING"
+)
+
+// N1N2MessageTransferError is the error body of N1N2MessageTransfer.
+// Ref: TS 29.518 §6.1.6.2.31.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/N1N2MessageTransferError
+type N1N2MessageTransferError struct {
+	Error   ProblemDetails        `json:"error"`
+	ErrInfo *N1N2MsgTxfrErrDetail `json:"errInfo,omitempty"`
+}
+
+// N1N2MsgTxfrErrDetail carries retry information. Ref: TS 29.518 §6.1.6.2.32.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/N1N2MsgTxfrErrDetail
+type N1N2MsgTxfrErrDetail struct {
+	RetryAfter int `json:"retryAfter,omitempty"`
+}
+
+// N1N2MsgTxfrFailureNotification reports a transfer that was not delivered.
+// Ref: TS 29.518 §6.1.6.2.30.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/N1N2MsgTxfrFailureNotification
+type N1N2MsgTxfrFailureNotification struct {
+	Cause          string `json:"cause"`
+	N1n2MsgDataURI string `json:"n1n2MsgDataUri"`
+}
+
+// UeN1N2InfoSubscriptionCreateData is the N1N2MessageSubscribe request (N1
+// attributes only). Ref: TS 29.518 §6.1.6.2.12.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/UeN1N2InfoSubscriptionCreateData
+type UeN1N2InfoSubscriptionCreateData struct {
+	N1MessageClass      string `json:"n1MessageClass,omitempty"`
+	N1NotifyCallbackURI string `json:"n1NotifyCallbackUri,omitempty"`
+}
+
+// UeN1N2InfoSubscriptionCreatedData is the N1N2MessageSubscribe answer.
+// Ref: TS 29.518 §6.1.6.2.13.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/UeN1N2InfoSubscriptionCreatedData
+type UeN1N2InfoSubscriptionCreatedData struct {
+	N1n2NotifySubscriptionID string `json:"n1n2NotifySubscriptionId"`
+}
+
+// N1MessageNotification is the JSON part of N1MessageNotify.
+// Ref: TS 29.518 §6.1.6.2.16.
+//
+// oapi: TS29518_Namf_Communication.yaml#/components/schemas/N1MessageNotification
+type N1MessageNotification struct {
+	N1NotifySubscriptionID string             `json:"n1NotifySubscriptionId,omitempty"`
+	N1MessageContainer     N1MessageContainer `json:"n1MessageContainer"`
+}
 
 // N1N2MessageTransferReqData is the request body of N1N2MessageTransfer.
 // Only the fields exercised by the Network-Triggered Service Request are modelled.
@@ -283,6 +340,9 @@ type N1N2MessageTransferReqData struct {
 	Ppi                *int                `json:"ppi,omitempty"`
 	Arp                *Arp                `json:"arp,omitempty"`
 	SupportedFeatures  string              `json:"supportedFeatures,omitempty"`
+	// N1n2FailureTxfNotifURI receives the failure notification of a transfer
+	// that was answered but could not be delivered.
+	N1n2FailureTxfNotifURI string `json:"n1n2FailureTxfNotifURI,omitempty"`
 }
 
 // N2InfoContainer carries N2 information (e.g. PDU session resource setup).

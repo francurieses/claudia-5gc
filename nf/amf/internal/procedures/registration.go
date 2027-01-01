@@ -146,11 +146,24 @@ type UDMAMSubscription struct {
 	// GPSI is the UE's GPSI from am-data "gpsis" (msisdn- form preferred), ""
 	// when the subscription carries none. Ref: TS 29.503 §6.1.6.2.4
 	GPSI string
+	// Mobility restrictions of am-data (TS 29.503 Table 6.1.6.2.4-1). A nil
+	// pointer means the attribute is absent.
+	RATRestrictions             []string
+	PrimaryRATRestrictions      *[]string
+	AllowedRATs                 *[]string
+	CoreNetworkTypeRestrictions []string
+}
+
+// UDMAMDataRefresher is the am-data Get of the change-notification path: any
+// non-2xx answer or invalid body is an error, so a failed fetch is never read as
+// an empty subscription. Ref: TS 29.503 §5.2.2.2, §5.2.2.5.2 NOTE 1
+type UDMAMDataRefresher interface {
+	FetchAMDataForUpdate(ctx context.Context, supi string) (*UDMAMSubscription, error)
 }
 
 // PCFClient calls PCF for UE-level policy (N15 interface, Npcf_UEPolicyControl).
 // Optional: when nil, no URSP policy is delivered at registration.
-// Ref: TS 29.525 §4.2.2.2
+// Ref: TS 29.525 §4.2.2.1
 type PCFClient interface {
 	// CreateUEPolicyAssociation creates a policy association for a UE at registration.
 	// Returns the policy association ID and the raw UE Policy Container bytes.
@@ -186,6 +199,7 @@ type RegistrationHandler struct {
 	amPolicy     AMPolicyClient // optional; when nil, no AM policy association is created
 	nssaa        NSSAAClient    // optional; when nil, no slice-specific auth is run
 	nssaaSpec    bool           // rel19: real GPSI, PENDING on non-auth failure (REL19-3.5 slice E)
+	amDataSpec   bool           // rel19: track am-data restrictions and apply changes
 	logger       *slog.Logger
 	nfInstanceID string
 	plmnMCC      string
@@ -285,7 +299,7 @@ func (h *RegistrationHandler) WithNSSF(nssf NSSFClient) {
 // WithPCF enables N15 UE policy delivery. When set, Phase3 will call PCF
 // to retrieve URSP rules and include IEI 0x7B in Registration Accept.
 // Non-fatal: if the PCF call fails the registration still completes.
-// Ref: TS 29.525 §4.2.2.2, TS 23.502 §4.2.2.2.2 step 17b
+// Ref: TS 29.525 §4.2.2.1, TS 23.502 §4.2.2.2.2 step 17b
 func (h *RegistrationHandler) WithPCF(pcf PCFClient) {
 	h.pcf = pcf
 }
@@ -434,26 +448,32 @@ func (h *RegistrationHandler) networkFeatureSupport(ctx context.Context, ue *amf
 }
 
 // buildTAIList builds the 5GS tracking area identity list for ue's
-// Registration Accept: the configured served TACs plus the UE's current TAC
-// (TS 24.501 §5.5.1.2.4 — the registration area assigned by the AMF shall
-// include the current TAI, otherwise the UE cancels Service Request from
-// CM-IDLE with "current TAI is not in the TAI list").
-// Ref: TS 24.501 §9.11.3.9, §8.2.7.1 (IEI 0x54)
+// Registration Accept: exactly the configured served TACs. The UE's current TAC
+// is no longer appended: registration from an unserved TAI is rejected (#15)
+// before this point (ServesTAI), so the current TAI is always in the list
+// (TS 24.501 §5.5.1.2.4). With no configured TACs the list is [current TAC].
+// Ref: TS 24.501 §9.11.3.9, §8.2.7.1 (IEI 0x54); TS 23.501 §5.3.2.3
 func (h *RegistrationHandler) buildTAIList(ue *amfctx.UEContext) []byte {
-	tacs := make([]uint32, 0, len(h.servedTACs)+1)
-	tacs = append(tacs, h.servedTACs...)
-	current := ue.TAI.TAC
-	found := false
-	for _, t := range tacs {
-		if t == current {
-			found = true
-			break
+	return nas.EncodeTAIList(h.plmnMCC, h.plmnMNC, h.registrationAreaTACs(ue.TAI.TAC))
+}
+
+// ServesTAI reports whether tai belongs to the AMF served set: TAI PLMN equal to
+// the AMF PLMN and TAC in served_tacs. An empty served_tacs serves every TAC of
+// the AMF PLMN (legacy / unit-test handlers). Ref: TS 23.501 §5.3.2.3;
+// TS 24.501 §5.5.1.2.5, §5.5.1.3.5.
+func (h *RegistrationHandler) ServesTAI(tai amfctx.TAI) bool {
+	if tai.MCC != h.plmnMCC || tai.MNC != h.plmnMNC {
+		return false
+	}
+	if len(h.servedTACs) == 0 {
+		return true
+	}
+	for _, t := range h.servedTACs {
+		if t == tai.TAC {
+			return true
 		}
 	}
-	if !found {
-		tacs = append(tacs, current)
-	}
-	return nas.EncodeTAIList(h.plmnMCC, h.plmnMNC, tacs)
+	return false
 }
 
 // WithNullSecurity selects NEA0 (if the UE offers EA0) with a real NIA when enabled (dev/debug only).
@@ -1034,18 +1054,6 @@ func (h *RegistrationHandler) Phase2_ProcessAuthResponse(
 		"message_type", "SecurityModeCommand",
 		"spec_ref", "TS 23.502 §4.2.2.2.2 step 14",
 	)
-	// DEV-ONLY: log NAS keys in hex for Wireshark NAS decryption.
-	// cipher_alg: 0=NEA0(null) 1=NEA1(SNOW3G) 2=NEA2(AES-CTR) 3=NEA3(ZUC)
-	log.Debug("NAS keys derived [Wireshark]",
-		"supi", ue.SUPI,
-		"cipher_alg_id", cipherAlg,
-		"k_nasenc_hex", hex.EncodeToString(ue.SecurityCtx.KNASenc),
-		"k_nasint_hex", hex.EncodeToString(ue.SecurityCtx.KNASint),
-		"kamf_hex", hex.EncodeToString(kamf),
-		"nas_dl_count", 0,
-		"nas_ul_count", 0,
-	)
-
 	metrics.NASMessagesTotal.WithLabelValues(nfName, "SecurityModeCommand", "OUT", "OK").Inc()
 
 	// Step 14: send Security Mode Command to UE (TS 24.501 §8.2.25).
@@ -1157,6 +1165,21 @@ func (h *RegistrationHandler) Phase3_ProcessSMCComplete(
 			SpecRef: "TS 24.501 §5.5.1.2.5", Err: fmt.Errorf("udm: get AM subscription: %w", err)}
 	}
 
+	// rel19: a subscription that restricts NR is rejected with 5GMM cause #15,
+	// except for emergency registration.
+	// Ref: TS 23.501 §5.3.4.1.1; TS 24.501 §5.5.1.2.5, Annex A.2
+	var amData *amfctx.AMData
+	if h.amDataSpec {
+		amData = AMDataFromSubscription(amSub)
+		if !emergency && NRRestricted(amData) {
+			metrics.ProcedureTotal.WithLabelValues(nfName, "InitialRegistration", "REJECT").Inc()
+			h.rollbackUDMRegistration(ctx, ue, uecmErr == nil)
+			return nil, &ErrRejectCause{Cause: nas.CauseNoSuitableCellsInTA,
+				SpecRef: "TS 23.501 §5.3.4.1.1; TS 24.501 Annex A.2",
+				Err:     errors.New("amf: NR is restricted by the subscription")}
+		}
+	}
+
 	// Step 14b (cont.): Nudm_SDM_Subscribe after the AM-data Get; non-fatal.
 	// Ref: TS 23.502 §4.2.2.2.2 step 14b, TS 29.503 §5.2.2.3
 	if sub, ok := h.udm.(UDMSDMSubscriber); ok {
@@ -1226,6 +1249,11 @@ func (h *RegistrationHandler) Phase3_ProcessSMCComplete(
 	if !nssaaUnsupported {
 		h.SplitPendingNSSAA(ue)
 	}
+	// Re-authenticated update with a pending configuration update: its slices are
+	// pending before the Accept. Ref: TS 24.501 §5.5.1.3.4
+	if ue.LastRegIsUpdate() {
+		h.ApplyConfigUpdateNSSAA(ue, nil)
+	}
 	// No allowed slice and none pending NSSAA: REGISTRATION REJECT #62, never an
 	// Accept with an empty Allowed NSSAI (min length 4, §9.11.3.37).
 	// Ref: TS 24.501 §5.5.1.2.5; TS 23.502 §4.2.2.2.2 step 21
@@ -1250,6 +1278,9 @@ func (h *RegistrationHandler) Phase3_ProcessSMCComplete(
 	ue.SubscribedAMBR.UL = amSub.AMBRUplink
 	ue.SubscribedAMBR.DL = amSub.AMBRDownlink
 	ue.GPSI = amSub.GPSI
+	ue.Lock()
+	ue.AMData = amData // nil under rel17
+	ue.Unlock()
 
 	// Assign new 5G-GUTI
 	// The UE is NOT 5GMM-REGISTERED yet: the AMF enters 5GMM-REGISTERED only once the
@@ -1330,20 +1361,29 @@ func (h *RegistrationHandler) Phase3_ProcessSMCComplete(
 	// policy container is delivered over DL NAS TRANSPORT (payload container type
 	// 0x05) after RegistrationComplete (handleRegistrationComplete) and staged in
 	// PendingPolicyContainer here.
-	// Ref: TS 23.502 §4.2.2.2.2 step 17b, §4.2.4.3; TS 24.501 Annex D; TS 29.525 §4.2.2.2
+	// Ref: TS 23.502 §4.2.2.2.2 step 17b, §4.2.4.3; TS 24.501 Annex D; TS 29.525 §4.2.2.1
 	if h.pcf != nil {
+		ue.MarkUEPolicyAssocRegistered() // a re-registration supersedes an earlier release
 		if opt.ueErr != nil {
 			log.Warn("PCF N15 CreateUEPolicyAssociation failed (non-fatal)",
 				"error", opt.ueErr, "interface", "N15",
-				"spec_ref", "TS 29.525 §4.2.2.2")
-		} else if len(opt.ueContainer) > 0 {
+				"spec_ref", "TS 29.525 §4.2.2.1")
+		} else {
+			// Kept also without a container (the PCF then pushes it with
+			// N1N2MessageTransfer), so deregistration releases it.
+			// Ref: TS 29.525 §4.2.2.1, §4.2.5
 			ue.PolicyAssociationID = opt.uePolID
-			ue.PendingPolicyContainer = opt.ueContainer
-			log.Info("PCF N15 policy association created — UE policy delivery queued for post-registration",
+			msg := "PCF N15 policy association created — waiting for the UE policy push"
+			if len(opt.ueContainer) > 0 {
+				ue.PendingPolicyContainer = opt.ueContainer
+				msg = "PCF N15 policy association created — UE policy delivery queued for post-registration"
+			}
+			log.Info(msg,
 				"pol_asso_id", opt.uePolID,
 				"policy_container_bytes", len(opt.ueContainer),
 				"interface", "N15", "direction", "OUT",
-				"spec_ref", "TS 29.525 §4.2.2.2")
+				"result", "OK",
+				"spec_ref", "TS 29.525 §4.2.2.1")
 		}
 	}
 
@@ -1647,8 +1687,13 @@ func (h *RegistrationHandler) limitAllowedNSSAI(ctx context.Context, ue *amfctx.
 }
 
 func buildAllowedNSSAI(subs []amfctx.SNSSAISubscribed) nas.NSSAI {
+	return toNASNSSAI(capAllowedNSSAI(subs))
+}
+
+// toNASNSSAI converts subs to the NSSAI IE form without applying a limit.
+func toNASNSSAI(subs []amfctx.SNSSAISubscribed) nas.NSSAI {
 	var n nas.NSSAI
-	for _, s := range capAllowedNSSAI(subs) {
+	for _, s := range subs {
 		sdUint := uint32(0xFFFFFF)
 		if s.SD != "" && len(s.SD) == 6 {
 			b, err := hex.DecodeString(s.SD)

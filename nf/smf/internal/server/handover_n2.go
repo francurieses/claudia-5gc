@@ -1,8 +1,9 @@
 package server
 
 // handover_n2.go — SMF answers for the N2 handover UpdateSMContext requests of the AMF
-// (hoState PREPARING / COMPLETED, n2SmInfoType HANDOVER_RES_ALLOC_FAIL) and of the Xn path
+// (hoState PREPARING / COMPLETED / CANCELLED, n2SmInfoType HANDOVER_RES_ALLOC_FAIL) and of the Xn path
 // switch legs (PATH_SWITCH_REQ, PATH_SWITCH_SETUP_FAIL). PREPARING and HANDOVER_RES_ALLOC_FAIL
+// and CANCELLED
 // are SBI response + in-memory state only; COMPLETED and PATH_SWITCH_REQ switch the UPF DL FAR
 // synchronously (pfcp_ho.go) and answer after the PFCP response; PATH_SWITCH_SETUP_FAIL
 // answers 204 and then deactivates or releases the PDU session (detached). SMF-005, human
@@ -64,6 +65,7 @@ func (s *Server) handleHandoverPreparing(w http.ResponseWriter, log *slog.Logger
 			log.Error("N2 HO preparing: decode HandoverRequiredTransfer failed", "direction", "IN",
 				"supi", sess.SUPI, "pdu_session_id", sess.PDUSessionID, "result", "REJECT", "error", err,
 				"spec_ref", "TS 23.502 §4.9.1.3.2 step 3")
+			s.resetRejectedHandover(sess)
 			smContextUpdateError(w, http.StatusUnprocessableEntity, "SYSTEM_FAILURE", err.Error(),
 				handoverPrepFailTransfer(ngapType.CausePresentProtocol, ngapType.CauseProtocolPresentSemanticError),
 				n2SmInfoTypeHandoverPrepFail)
@@ -84,6 +86,7 @@ func (s *Server) handleHandoverPreparing(w http.ResponseWriter, log *slog.Logger
 		log.Error("N2 HO preparing: encode PDUSessionResourceSetupRequestTransfer failed", "direction", "OUT",
 			"supi", sess.SUPI, "pdu_session_id", sess.PDUSessionID, "result", "FAILURE", "error", err,
 			"spec_ref", "TS 23.502 §4.9.1.3.2 step 6")
+		s.resetRejectedHandover(sess)
 		smContextUpdateError(w, http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error(),
 			handoverPrepFailTransfer(ngapType.CausePresentRadioNetwork, ngapType.CauseRadioNetworkPresentHoFailureInTarget5GCNgranNodeOrTargetSystem),
 			n2SmInfoTypeHandoverPrepFail)
@@ -110,6 +113,71 @@ func (s *Server) handleHandoverPreparing(w http.ResponseWriter, log *slog.Logger
 		"n2SmInfo":     base64.StdEncoding.EncodeToString(transfer),
 		"n2SmInfoType": n2SmInfoTypePduResSetupReq,
 	})
+}
+
+// clearHandoverLocked drops the handover target data and sets HOState NONE.
+// The caller holds sessionMu. Ref: TS 29.502 §5.2.2.3.4.
+func clearHandoverLocked(sess *Session) {
+	sess.HOTargetGNBIP = nil
+	sess.HOTargetDLTEID = 0
+	sess.HODirectForwarding = false
+	sess.HOState = hoStateNone
+}
+
+// resetRejectedHandover applies the SMF-side effect of a 4xx/5xx answer to a PREPARING or
+// HANDOVER_REQ_ACK update: hoState NONE and no target data. The AMF relies on it and does
+// not cancel a PDU session the SMF rejected.
+// A session that never recorded a handover (empty HOState, equivalent to NONE) is left as is.
+// Ref: TS 29.502 §5.2.2.3.4.2 steps 2b and 4b.
+func (s *Server) resetRejectedHandover(sess *Session) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if sess.HOState != "" {
+		clearHandoverLocked(sess)
+	}
+}
+
+// handleHandoverCancel serves hoState CANCELLED (the AMF aborts an N2 handover): clears the
+// target data and flags, sets HOState NONE and answers 200 {"hoState":"CANCELLED"}. The
+// session State is unchanged and no PFCP is sent (preparation never touched the UPF), also
+// for a RELEASING session. Idempotent. After COMPLETED it is a no-op with a WARN: the DL path
+// stays on the target. Unknown context -> 404 SmContextUpdateError without n2SmInfo.
+// A COMPLETED whose PFCP exchange is still pending ends as COMPLETED on success.
+// Ref: TS 29.502 §5.2.2.3.4.4; TS 23.502 §4.9.1.4; docs/procedures/N2Handover.md §10.7.
+func (s *Server) handleHandoverCancel(w http.ResponseWriter, base *slog.Logger, smContextRef string, body map[string]interface{}) {
+	const spec = "TS 29.502 §5.2.2.3.4.4"
+	log := base.With("procedure", "N2Handover", "interface", "Nsmf", "direction", "IN")
+	cause, _ := body["cause"].(string)
+
+	s.sessionMu.Lock()
+	sess := s.sessions[smContextRef]
+	if sess == nil {
+		s.sessionMu.Unlock()
+		log.Warn("N2 HO cancel: session not found", "result", "REJECT",
+			"cause", "CONTEXT_NOT_FOUND", "spec_ref", spec)
+		smContextUpdateError(w, http.StatusNotFound, "CONTEXT_NOT_FOUND", "sm context not found", nil, "")
+		return
+	}
+	prev := sess.HOState
+	if prev == "" {
+		prev = hoStateNone
+	}
+	if prev != hoStateCompleted {
+		clearHandoverLocked(sess)
+		sess.HOTargetFailed, sess.HOReleaseOnDeactivate = false, false
+	}
+	supi, psi, seid := sess.SUPI, sess.PDUSessionID, sess.SEID
+	s.sessionMu.Unlock()
+
+	log = log.With("supi", supi, "pdu_session_id", psi, "seid", seid, "previous_ho_state", prev,
+		"cause", cause, "result", "OK", "spec_ref", spec)
+	if prev == hoStateCompleted {
+		log.Warn("N2 HO cancel after COMPLETED: nothing changed, DL path stays on the target",
+			"ho_state", hoStateCompleted)
+	} else {
+		log.Info("N2 HO cancel: target data cleared (no PFCP)", "ho_state", hoStateNone)
+	}
+	writeHOState(w, hoStateCancelled)
 }
 
 // handleHandoverResAllocFail serves n2SmInfoType HANDOVER_RES_ALLOC_FAIL: the target NG-RAN

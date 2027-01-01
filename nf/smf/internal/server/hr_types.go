@@ -80,6 +80,9 @@ type HRSession struct {
 	UEReleaseDone       bool
 	UEReleaseResult     string
 	DeleteDeferred      bool
+	// SkipN16Release: the AMF asked for vsmfReleaseOnly, so no N16 Release is sent (HomeN16Done stays
+	// false: the H-SMF released nothing). Ref: TS 29.502 §6.1.6.2.6.
+	SkipN16Release bool
 	// N16UpdateUnknown: the UE-initiated N16 Update got no usable answer, so the H-SMF may have released
 	// already; a later N16 Release answered 404 CONTEXT_NOT_FOUND then counts as released.
 	N16UpdateUnknown bool

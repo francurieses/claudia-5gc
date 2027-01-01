@@ -350,7 +350,7 @@ func (f *hrFixture) assertRolledBack(t *testing.T) {
 		t.Errorf("sessions left = %d", left)
 	}
 	// The UE address went back to the pool: the whole /24 is allocatable again.
-	pool, _ := f.s.hrPoolFor("internet")
+	pool, _ := f.s.poolForDNN("internet")
 	ip, err := pool.Allocate()
 	if err != nil {
 		t.Fatal(err)

@@ -108,8 +108,8 @@ Risk: **READ** changes nothing · **MUTATING** changes a stored setting · **DIS
 |---|---|---|
 | `core_health` | READ | Health of every NF in the NRF: a live mTLS /healthz on each SBI address, plus Prometheus up. A `dependencies` block reports portal (reachable, store), Loki, Jaeger and Prometheus (2 s probe each). |
 | `deployment_status` | READ | Deployment mode and reported services, from the portal. |
-| `subscriber_list` | READ | Subscribers from the UDR. K, OPc, OP and SQN are always redacted. Error `PORTAL_STORE_UNAVAILABLE` (-32000, hint `docker restart mgmt-portal`) when the portal store is down. |
-| `subscriber_get` | READ | One subscriber and its RFSP override. Secrets redacted. Same `PORTAL_STORE_UNAVAILABLE` error when the store is down. |
+| `subscriber_list` | READ | Subscribers from the UDR. K, OPc and OP are never returned (`k_set`/`opc_set` say whether K and OPc are stored); SQN is redacted. Error `PORTAL_STORE_UNAVAILABLE` (-32000, hint `docker restart mgmt-portal`) when the portal store is down. |
+| `subscriber_get` | READ | One subscriber and its RFSP override. `k_set`/`opc_set` instead of the keys; SQN redacted. Same `PORTAL_STORE_UNAVAILABLE` error when the store is down. |
 | `config_view` | READ | Slices, DNNs, slice QoS and policy templates. Each is tagged runtime or restart_required. Only `policy_templates` carries `PORTAL_STORE_UNAVAILABLE` when the store is down; other sections stay readable. |
 | `pws_list` | READ | PWS broadcasts in the portal's CBC store. |
 | `mcp_info` | READ | The MCP server itself: version, build commit, access mode, caller role, tool and alias counts, tools hidden by the access mode, and a 2 s parallel reachability probe of every upstream (NRF, AMF, SMF, UDM, PCF, BSF, NEF, SMSF, portal, Prometheus, Loki, Jaeger) with latency.
@@ -150,7 +150,7 @@ Risk: **READ** changes nothing · **MUTATING** changes a stored setting · **DIS
 | `pws_resend` | DISRUPTIVE | Re-send an existing PWS broadcast to the gNBs (Write-Replace Warning, TS 38.413 §8.9.1) through the portal. |
 | `sms_send_mt` | DISRUPTIVE | Send a mobile-terminated SMS to a UE through the SMSF (TS 23.502 §4.13.3). The text is base64, 1 to 255 decoded bytes. A UE without SMS activation returns `CONTEXT_NOT_FOUND`. |
 
-`ue_an_release_nw` needs a CM-CONNECTED UE and refuses a CM-IDLE one. With the default lab configuration the `af_qos_session_*` tools fail with NEF HTTP 401, because the NRF and the NEF use different OAuth2 signing secrets; align them before use. `sms_send_mt` returns `CONTEXT_NOT_FOUND` for a UE without SMS activation.
+`ue_an_release_nw` needs a CM-CONNECTED UE and refuses a CM-IDLE one. `sms_send_mt` returns `CONTEXT_NOT_FOUND` for a UE without SMS activation.
 
 ### Runtime configuration, simulators, audit
 

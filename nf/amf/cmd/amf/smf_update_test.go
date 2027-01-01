@@ -255,3 +255,18 @@ func TestHTTPSMFClient_ResAllocFailCancelledIsA2xx(t *testing.T) {
 		t.Fatalf("got %+v body %v", r, last)
 	}
 }
+
+// TestHTTPSMFClient_CancelHandover checks the exact handover cancel body.
+// Ref: TS 29.502 §5.2.2.3.4.4.
+func TestHTTPSMFClient_CancelHandover(t *testing.T) {
+	var last map[string]any
+	var path, corr string
+	c := smfServer(t, 200, `{"hoState":"CANCELLED"}`, &last, &path, &corr)
+	r := c.CancelHandover(logging.WithCorrelationID(context.Background(), "01CANCELCORR"), "ref1")
+	if !r.OK() || r.HoState != "CANCELLED" || corr != "01CANCELCORR" || path != "/nsmf-pdusession/v1/sm-contexts/ref1/modify" {
+		t.Fatalf("result=%+v corr=%q path=%q", r, corr, path)
+	}
+	if len(last) != 2 || last["hoState"] != "CANCELLED" || last["cause"] != "HO_FAILURE" {
+		t.Fatalf("body = %v", last)
+	}
+}

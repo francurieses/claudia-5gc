@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,8 +29,10 @@ import (
 	"github.com/francurieses/claudia-5gc/shared/capability"
 	"github.com/francurieses/claudia-5gc/shared/crypto/eap"
 	"github.com/francurieses/claudia-5gc/shared/logging"
+	"github.com/francurieses/claudia-5gc/shared/observability/metrics"
 	"github.com/francurieses/claudia-5gc/shared/sbi"
 	"github.com/francurieses/claudia-5gc/shared/sbi/features"
+	"github.com/oklog/ulid/v2"
 )
 
 // ---- AUSF Client (Nausf_UEAuthentication) --------------------------------
@@ -1106,7 +1109,20 @@ type amSnssai struct {
 	SubjectToNSSAA bool   `json:"subjectToNetworkSliceSpecificAuthenticationAndAuthorization,omitempty"`
 }
 
+// GetAMSubscriptionData is the registration-time Nudm_SDM_Get of am-data.
+// Ref: TS 29.503 §5.2.2.2
 func (c *HTTPUDMClient) GetAMSubscriptionData(ctx context.Context, supi string) (*procedures.UDMAMSubscription, error) {
+	return c.getAMData(ctx, supi, false)
+}
+
+// FetchAMDataForUpdate implements procedures.UDMAMDataRefresher: any non-2xx
+// answer or invalid body is an error, so that a failed fetch is never read as an
+// empty subscription. Ref: TS 29.503 §5.2.2.2, §5.2.2.5.2 NOTE 1
+func (c *HTTPUDMClient) FetchAMDataForUpdate(ctx context.Context, supi string) (*procedures.UDMAMSubscription, error) {
+	return c.getAMData(ctx, supi, true)
+}
+
+func (c *HTTPUDMClient) getAMData(ctx context.Context, supi string, strict bool) (*procedures.UDMAMSubscription, error) {
 	rt, rerr := c.route(ctx, supi)
 	if rerr != nil {
 		return nil, &procedures.UDMError{Op: "sdm get", Err: rerr}
@@ -1129,8 +1145,8 @@ func (c *HTTPUDMClient) GetAMSubscriptionData(ctx context.Context, supi string) 
 		return nil, fmt.Errorf("amf: get AM data: %w", err)
 	}
 	defer resp.Body.Close()
-	if rt != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		// Roaming path only: an error answer (hUDM, SEPP 504) fails the fetch.
+	if (strict || rt != nil) && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		// Refresh and roaming paths: an error answer (hUDM, SEPP 504) fails the fetch.
 		return nil, udmProblem("sdm get", resp)
 	}
 
@@ -1152,8 +1168,23 @@ func (c *HTTPUDMClient) GetAMSubscriptionData(ctx context.Context, supi string) 
 		// Raw JSON: a non-string answer is a negotiation failure (R13), not a
 		// decode failure of the whole response.
 		SupportedFeatures json.RawMessage `json:"supportedFeatures"`
+		// Mobility restrictions (TS 29.503 Table 6.1.6.2.4-1). Raw: a wrong type
+		// must not fail the registration-time decode.
+		RATRestrictions             json.RawMessage `json:"ratRestrictions"`
+		PrimaryRATRestrictions      json.RawMessage `json:"primaryRatRestrictions"`
+		AllowedRATs                 json.RawMessage `json:"allowedRATs"`
+		CoreNetworkTypeRestrictions json.RawMessage `json:"coreNetworkTypeRestrictions"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxNegotiationBodyBytes)).Decode(&result); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxNegotiationBodyBytes))
+	if err == nil {
+		if strict {
+			err = strictAMData(raw)
+		}
+		if err == nil {
+			err = json.NewDecoder(bytes.NewReader(raw)).Decode(&result)
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("udm: decode AM data: %w", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -1167,6 +1198,32 @@ func (c *HTTPUDMClient) GetAMSubscriptionData(ctx context.Context, supi string) 
 		AMBRUplink:   parseBitRateKbps(result.SubscribedUEAMBR.Uplink),
 		AMBRDownlink: parseBitRateKbps(result.SubscribedUEAMBR.Downlink),
 		GPSI:         pickGPSI(result.GPSIs),
+	}
+	for _, a := range []struct {
+		name string
+		raw  json.RawMessage
+		set  func([]string)
+	}{
+		{"ratRestrictions", result.RATRestrictions, func(v []string) { sub.RATRestrictions = v }},
+		{"primaryRatRestrictions", result.PrimaryRATRestrictions, func(v []string) { sub.PrimaryRATRestrictions = &v }},
+		{"allowedRATs", result.AllowedRATs, func(v []string) { sub.AllowedRATs = &v }},
+		{"coreNetworkTypeRestrictions", result.CoreNetworkTypeRestrictions, func(v []string) { sub.CoreNetworkTypeRestrictions = v }},
+	} {
+		if len(a.raw) == 0 || string(a.raw) == "null" {
+			continue
+		}
+		var v []string
+		if err := json.Unmarshal(a.raw, &v); err != nil {
+			if strict {
+				return nil, fmt.Errorf("udm: decode AM data %s: %w", a.name, err)
+			}
+			cmp.Or(c.logger, slog.Default()).WarnContext(ctx, "am-data restriction of the wrong type ignored",
+				"nf", "AMF", "procedure", "SDMGet", "interface", "Nudm", "direction", "IN",
+				"supi", supi, "attribute", a.name, "result", "FAILURE", "error", err,
+				"spec_ref", "TS 29.503 §6.1.6.2.4")
+			continue
+		}
+		a.set(v)
 	}
 	toCtx := func(in []amSnssai) []amfctx.SNSSAISubscribed {
 		var out []amfctx.SNSSAISubscribed
@@ -1183,6 +1240,40 @@ func (c *HTTPUDMClient) GetAMSubscriptionData(ctx context.Context, supi string) 
 	sub.DefaultNSSAI = toCtx(result.NSSAI.DefaultSingleNssais)
 	sub.AllowedNSSAI = procedures.MergeSubscribedNSSAI(sub.DefaultNSSAI, toCtx(result.NSSAI.SingleNssais))
 	return sub, nil
+}
+
+// strictAMData rejects a body that is not an am-data object, one without any
+// am-data attribute, or one with non-default S-NSSAIs but none of the mandatory
+// defaultSingleNssais: only a valid answer may show that the subscription has no
+// S-NSSAI. An absent or empty nssai next to other attributes shows that. Ref: TS 29.503 §6.1.6.2.2, §6.1.6.2.4
+func strictAMData(raw []byte) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return err
+	}
+	if obj == nil {
+		return errors.New("body is not a JSON object")
+	}
+	if n, ok := obj["nssai"]; ok {
+		var nssai struct {
+			Default []amSnssai `json:"defaultSingleNssais"`
+			Single  []amSnssai `json:"singleNssais"`
+		}
+		if err := json.Unmarshal(n, &nssai); err != nil {
+			return fmt.Errorf("nssai: %w", err)
+		}
+		if len(nssai.Default) == 0 {
+			if len(nssai.Single) > 0 {
+				return errors.New("nssai without defaultSingleNssais")
+			}
+			delete(obj, "nssai")
+		}
+	}
+	delete(obj, "supportedFeatures") // negotiation, not subscription data
+	if len(obj) == 0 {
+		return errors.New("body has no am-data attribute")
+	}
+	return nil
 }
 
 // pickGPSI selects the GPSI the AMF uses towards the NSSAAF from the subscribed
@@ -1237,7 +1328,8 @@ type SMFClient interface {
 	// problems never fail the call. Ref: TS 29.500 §6.6.2.
 	CreateSMContext(ctx context.Context, supi, dnn string, pduSessionID uint8, n1SmMsg []byte, snssai amfctx.SNSSAISubscribed) (smContextRef string, n1SmResp []byte, n2SmInfo []byte, negotiated features.Set, err error)
 	UpdateSMContext(ctx context.Context, smContextRef string, n2SmInfo []byte) error
-	DeleteSMContext(ctx context.Context, smContextRef string) error
+	// ReleaseSMContext sends Nsmf_PDUSession_ReleaseSMContext (TS 29.502 §5.2.2.4).
+	ReleaseSMContext(ctx context.Context, smContextRef string, data nasmsg.SMContextReleaseData) error
 	// NotifyANRelease sends Nsmf_PDUSession_UpdateSMContext with upCnxState=DEACTIVATED
 	// so the SMF can instruct the UPF to suspend DL forwarding.
 	// Ref: TS 29.502 §5.2.2.3.2, TS 23.502 §4.2.6 step 5
@@ -1267,6 +1359,69 @@ type HTTPSMFClient struct {
 	// logger is the base logger for the FeatureNegotiation record; nil =
 	// slog.Default().
 	logger *slog.Logger
+	// self is the AMF identity for smContextStatusUri, servingNetwork and
+	// guami; nil = not configured, none of them is sent. selfWarn limits the
+	// resulting warning to once. Both are pointers, shared by withAddress copies.
+	self     *smfSelf
+	selfWarn *sync.Once
+}
+
+// smfSelf is the AMF identity sent in SmContextCreateData.
+type smfSelf struct {
+	apiRoot, mcc, mnc, amfID string
+}
+
+// smfSelfWarn covers a client on which SetSelf was never called.
+var smfSelfWarn sync.Once
+
+// SetSelf configures the identity sent in CreateSMContext under rel19: apiRoot
+// is the https SBI apiRoot of the AMF callback server; the GUAMI AMF ID is
+// built as in HTTPUDMClient.SetSelf (TS 23.003 §2.10.1). An incomplete identity
+// leaves the client without one. Ref: TS 29.502 Table 6.1.6.2.2-1.
+func (c *HTTPSMFClient) SetSelf(apiRoot, mcc, mnc string, amfRegionID uint8, amfSetID uint16, amfPointer uint8) {
+	c.selfWarn = &sync.Once{}
+	c.self = nil
+	if !strings.HasPrefix(apiRoot, "https://") || mcc == "" || mnc == "" {
+		return
+	}
+	amfID := uint32(amfRegionID)<<16 | uint32(amfSetID&0x3FF)<<6 | uint32(amfPointer&0x3F)
+	c.self = &smfSelf{apiRoot: strings.TrimRight(apiRoot, "/"), mcc: mcc, mnc: mnc,
+		amfID: fmt.Sprintf("%06X", amfID)}
+}
+
+// addStatusSubscription adds smContextStatusUri, servingNetwork and guami to a
+// rel19 CreateSMContext body and reports the fresh notifyId to the caller
+// through ctx. rel17 and nil profile leave fields untouched.
+// Ref: TS 29.502 §5.2.2.2.1, Table 6.1.6.2.2-1; TS 29.500 §6.5.2.
+func (c *HTTPSMFClient) addStatusSubscription(ctx context.Context, fields map[string]any, supi string, psi uint8) {
+	if !features.SpecLiteral(c.profile) {
+		return
+	}
+	if c.self == nil {
+		once := c.selfWarn
+		if once == nil {
+			once = &smfSelfWarn
+		}
+		once.Do(func() {
+			log := c.logger
+			if log == nil {
+				log = slog.Default()
+			}
+			log.WarnContext(ctx, "AMF identity not configured - CreateSMContext sent without smContextStatusUri",
+				"nf", "AMF", "procedure", "SMContextStatusNotify", "interface", "Nsmf", "direction", "OUT",
+				"spec_ref", "TS 29.502 §6.1.6.2.2", "supi", supi)
+		})
+		return
+	}
+	notifyID := ulid.Make().String()
+	fields["smContextStatusUri"] = fmt.Sprintf("%s%s/%s/%d/%s", c.self.apiRoot,
+		amfsbi.SMContextStatusCallbackPath, url.PathEscape(supi), psi, notifyID)
+	plmn := map[string]any{"mcc": c.self.mcc, "mnc": c.self.mnc}
+	fields["servingNetwork"] = plmn
+	fields["guami"] = map[string]any{"plmnId": plmn, "amfId": c.self.amfID}
+	if sub, ok := amfctx.StatusSubscriptionFrom(ctx); ok {
+		sub.NotifyID = notifyID
+	}
 }
 
 // withAddress returns a copy of c targeting another SMF address (per-slice
@@ -1312,6 +1467,7 @@ func (c *HTTPSMFClient) CreateSMContext(ctx context.Context, supi, dnn string, p
 	if offer != "" {
 		fields["supportedFeatures"] = offer
 	}
+	c.addStatusSubscription(ctx, fields, supi, pduSessionID)
 	// Home-routed roaming session (ROAM-002): the attributes that make the local
 	// SMF a V-SMF. hplmnSnssai is always sent for a roaming session, also with
 	// identity mapping; dnn becomes the full DNN. Absent = byte-identical body.
@@ -1579,6 +1735,13 @@ func (c *HTTPSMFClient) CompleteHandover(ctx context.Context, smContextRef strin
 	return c.postUpdateSMContext(ctx, smContextRef, map[string]any{"hoState": "COMPLETED"})
 }
 
+// CancelHandover sends the handover cancel UpdateSMContext (hoState=CANCELLED,
+// cause=HO_FAILURE) for a PDU session of an aborted N2 handover.
+// Ref: TS 29.502 §5.2.2.3.4.4, TS 23.502 §4.9.1.4
+func (c *HTTPSMFClient) CancelHandover(ctx context.Context, smContextRef string) ngap.SMFUpdateResult {
+	return c.postUpdateSMContext(ctx, smContextRef, map[string]any{"hoState": "CANCELLED", "cause": "HO_FAILURE"})
+}
+
 // gNBValueMinDigits is the minimum number of hex digits of NgRanTargetId gNbId.gNBValue
 // (pattern ^[A-Fa-f0-9]{6,8}$, TS 29.571 GNbId).
 const gNBValueMinDigits = 6
@@ -1655,7 +1818,8 @@ func (e *smfActivateError) Error() string {
 func (e *smfActivateError) SMFApplicationCause() string { return e.cause }
 
 // newSMFActivateError builds the typed error from a non-200 response, reading
-// ProblemDetails.cause from a bounded JSON (application/problem+json) body.
+// the cause from a bounded JSON body: SmContextUpdateError.error.cause
+// (TS 29.502 §6.1.6.2.36), else a bare ProblemDetails.cause.
 func newSMFActivateError(resp *http.Response) *smfActivateError {
 	e := &smfActivateError{status: resp.StatusCode}
 	if !strings.Contains(resp.Header.Get("Content-Type"), "json") {
@@ -1667,9 +1831,12 @@ func newSMFActivateError(resp *http.Response) *smfActivateError {
 	}
 	var pd struct {
 		Cause string `json:"cause"`
+		Error struct {
+			Cause string `json:"cause"`
+		} `json:"error"`
 	}
 	if json.Unmarshal(raw, &pd) == nil {
-		e.cause = pd.Cause
+		e.cause = cmp.Or(pd.Error.Cause, pd.Cause)
 	}
 	return e
 }
@@ -1783,21 +1950,182 @@ func (c *HTTPSMFClient) ModifyQoSSMContext(ctx context.Context, smContextRef str
 	return n1SmResp, n2SmInfo, nil
 }
 
-func (c *HTTPSMFClient) DeleteSMContext(ctx context.Context, smContextRef string) error {
-	u := "https://" + c.address + "/nsmf-pdusession/v1/sm-contexts/" + smContextRef
-	req, _ := http.NewRequestWithContext(ctx, "DELETE", u, nil)
+// maxSMReleaseBody bounds the release response body read and drained by the AMF.
+const maxSMReleaseBody = 64 << 10
+
+// Values of the http_route log field of a release. Ref: TS 29.502 §5.2.2.4
+const (
+	smReleaseRoutePost     = "POST release"
+	smReleaseRouteDelete   = "DELETE"
+	smReleaseRouteFallback = "DELETE (fallback)"
+)
+
+// causeResourceURIStructureNotFound means the peer has no such route, so the SM
+// context may still exist. Ref: TS 29.500 Table 5.2.7.2-1
+const causeResourceURIStructureNotFound = "RESOURCE_URI_STRUCTURE_NOT_FOUND"
+
+// ReleaseSMContext implements Nsmf_PDUSession_ReleaseSMContext (consumer side).
+// Under rel19 it is POST .../sm-contexts/{ref}/release with
+// SmContextReleaseData, with one DELETE retry when the peer is an older SMF of
+// this project without that route (405, or a 404 that is not
+// application/problem+json). Under rel17 or without a profile it is the legacy
+// DELETE without body and data is not sent. An unknown SM context is returned
+// as an error wrapping nasmsg.ErrSMContextNotFound. Nothing is remembered
+// between calls.
+// Ref: TS 29.502 §5.2.2.4, §6.1.3.3.4.3; TS 29.500 §5.2.7.2;
+// docs/procedures/PduSessionRelease.md §5.3
+func (c *HTTPSMFClient) ReleaseSMContext(ctx context.Context, smContextRef string, data nasmsg.SMContextReleaseData) error {
+	if !features.SpecLiteral(c.profile) {
+		status, err := c.deleteSMContext(ctx, smContextRef)
+		c.logRelease(ctx, smContextRef, smReleaseRouteDelete, "", status, err)
+		return err
+	}
+
+	status, fallback, err := c.postReleaseSMContext(ctx, smContextRef, data)
+	if !fallback {
+		c.logRelease(ctx, smContextRef, smReleaseRoutePost, data.Cause, status, err)
+		return err
+	}
+	c.log().WarnContext(ctx, "SMF has no release custom operation - falling back to DELETE",
+		c.releaseAttrs(ctx, smContextRef, smReleaseRouteFallback, "", status)...)
+	status, err = c.deleteSMContext(ctx, smContextRef)
+	c.logRelease(ctx, smContextRef, smReleaseRouteFallback, "", status, err)
+	return err
+}
+
+// postReleaseSMContext sends the release custom operation. fallback reports
+// that the peer has no such route. status is 0 when there was no answer.
+func (c *HTTPSMFClient) postReleaseSMContext(ctx context.Context, smContextRef string,
+	data nasmsg.SMContextReleaseData) (status int, fallback bool, err error) {
+	body, err := json.Marshal(data)
+	if err != nil {
+		return 0, false, fmt.Errorf("smf: encode release sm context: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://"+c.address+"/nsmf-pdusession/v1/sm-contexts/"+smContextRef+"/release",
+		bytes.NewReader(body))
+	if err != nil {
+		return 0, false, fmt.Errorf("smf: build release sm context request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Only the release custom operation carries it: the DELETE bytes are frozen.
+	if id := logging.CorrelationID(ctx); id != "" {
+		req.Header.Set("X-Correlation-Id", id)
+	}
+
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("smf: delete sm context: %w", err)
+		return 0, false, fmt.Errorf("smf: release sm context: %w", err)
 	}
-	resp.Body.Close()
+	defer func() {
+		drainSMRelease(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	status = resp.StatusCode
+	switch status {
+	case http.StatusNoContent, http.StatusOK: // a 200 body is ignored
+		return status, false, nil
+	case http.StatusMethodNotAllowed:
+		return status, true, nil
+	case http.StatusNotFound:
+		// A parameter error still yields the media type; no type at all is "".
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mediaType != "application/problem+json" {
+			return status, true, nil
+		}
+		var pd struct {
+			Cause string `json:"cause"`
+		}
+		// An unreadable ProblemDetails leaves cause empty: still "not found".
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxSMReleaseBody)).Decode(&pd)
+		if pd.Cause == causeResourceURIStructureNotFound {
+			return status, false, fmt.Errorf("smf: release sm context: status %d cause %s", status, pd.Cause)
+		}
+		return status, false, fmt.Errorf("smf: release sm context: status %d: %w", status, nasmsg.ErrSMContextNotFound)
+	default:
+		return status, false, fmt.Errorf("smf: release sm context: status %d", status)
+	}
+}
+
+// deleteSMContext is the legacy release: DELETE without body, byte-identical for
+// rel17. status is 0 when there was no answer.
+func (c *HTTPSMFClient) deleteSMContext(ctx context.Context, smContextRef string) (int, error) {
+	u := "https://" + c.address + "/nsmf-pdusession/v1/sm-contexts/" + smContextRef
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	if err != nil {
+		return 0, fmt.Errorf("smf: build delete sm context request: %w", err)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("smf: delete sm context: %w", err)
+	}
+	drainSMRelease(resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("smf: delete sm context: status %d: %w", resp.StatusCode, nasmsg.ErrSMContextNotFound)
+		return resp.StatusCode, fmt.Errorf("smf: delete sm context: status %d: %w", resp.StatusCode, nasmsg.ErrSMContextNotFound)
 	}
-	if resp.StatusCode != 204 && resp.StatusCode != 200 {
-		return fmt.Errorf("smf: delete sm context: status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("smf: delete sm context: status %d", resp.StatusCode)
 	}
-	return nil
+	return resp.StatusCode, nil
+}
+
+// drainSMRelease reads a bounded amount of body so the stream can be reused.
+func drainSMRelease(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxSMReleaseBody))
+}
+
+func (c *HTTPSMFClient) log() *slog.Logger {
+	if c.logger != nil {
+		return c.logger
+	}
+	return slog.Default()
+}
+
+func (c *HTTPSMFClient) releaseAttrs(ctx context.Context, smContextRef, route, cause string, status int) []any {
+	attrs := []any{
+		"procedure", "PduSessionRelease",
+		"interface", "Nsmf", "direction", "OUT",
+		"spec_ref", "TS 29.502 §5.2.2.4",
+		"correlation_id", logging.CorrelationID(ctx),
+		"smContextRef", smContextRef, "http_route", route, "http_status", status,
+	}
+	if cause != "" {
+		attrs = append(attrs, "cause", cause)
+	}
+	return attrs
+}
+
+// logRelease records the outcome of a release. An unknown SM context is the
+// wanted outcome, not a failure.
+func (c *HTTPSMFClient) logRelease(ctx context.Context, smContextRef, route, cause string, status int, err error) {
+	attrs := c.releaseAttrs(ctx, smContextRef, route, cause, status)
+	if err != nil && !errors.Is(err, nasmsg.ErrSMContextNotFound) {
+		metrics.ProcedureTotal.WithLabelValues("AMF", "PduSessionRelease", "FAILURE").Inc()
+		c.log().WarnContext(ctx, "SM context release failed", append(attrs, "result", "FAILURE", "error", err)...)
+		return
+	}
+	metrics.ProcedureTotal.WithLabelValues("AMF", "PduSessionRelease", "OK").Inc()
+	c.log().InfoContext(ctx, "SM context release answered", append(attrs, "result", "OK")...)
+}
+
+// releaseSMContextNoCause releases an SM context for the triggers that have no
+// fitting Cause value (restart purge, gNB setup failure, gNB loss, implicit
+// detach). An unknown SM context is already released, so it is not an error.
+// Ref: TS 29.502 §5.2.2.4, Table 6.1.6.3.8-1
+func releaseSMContextNoCause(ctx context.Context, r nasmsg.SMContextReleaser, logger *slog.Logger, smContextRef string) error {
+	err := r.ReleaseSMContext(ctx, smContextRef, nasmsg.SMContextReleaseData{})
+	if errors.Is(err, nasmsg.ErrSMContextNotFound) {
+		logger.InfoContext(ctx, "SM context already released at SMF",
+			"procedure", "PduSessionRelease",
+			"interface", "Nsmf", "direction", "OUT",
+			"smContextRef", smContextRef,
+			"result", "OK", "cause", "ALREADY_RELEASED",
+			"spec_ref", "TS 29.502 §5.2.2.4")
+		return nil
+	}
+	return err
 }
 
 // ---- NRF Client (Nnrf_NFDiscovery) ----------------------------------------
@@ -2089,27 +2417,74 @@ func (c *HTTPNSSFClient) NSSelection(ctx context.Context, nfType, nfID string, r
 type HTTPPCFClient struct {
 	address string
 	client  *http.Client
+	// self is the AMF identity of the Create request; nil = not configured, the
+	// PCF then answers as to an AMF without N1N2 push support.
+	self *pcfSelf
+}
+
+// pcfSelf is the AMF identity sent in PolicyAssociationRequest.
+type pcfSelf struct {
+	nfInstanceID, apiRoot, mcc, mnc, amfID string
+}
+
+// SetSelf configures notificationUri, guami and servingNfId: nfInstanceID is
+// the one registered in the NRF, apiRoot the https SBI apiRoot of the AMF
+// callback server, the GUAMI AMF ID is built as in HTTPSMFClient.SetSelf. An
+// incomplete identity leaves the client without one and is logged once here.
+// Ref: TS 29.525 Table 5.6.2.3-1; TS 23.003 §2.10.1.
+func (c *HTTPPCFClient) SetSelf(nfInstanceID, apiRoot, mcc, mnc string, amfRegionID uint8, amfSetID uint16, amfPointer uint8) {
+	c.self = nil
+	if nfInstanceID == "" || !strings.HasPrefix(apiRoot, "https://") || mcc == "" || mnc == "" {
+		slog.Warn("incomplete AMF identity - UE policy associations use the legacy path (no N1N2 push)",
+			"nf", "AMF", "procedure", "UEPolicyDelivery", "interface", "N15", "direction", "OUT",
+			"nf_instance_id", nfInstanceID, "api_root", apiRoot, "mcc", mcc, "mnc", mnc,
+			"spec_ref", "TS 29.525 §4.2.2.1")
+		return
+	}
+	amfID := uint32(amfRegionID)<<16 | uint32(amfSetID&0x3FF)<<6 | uint32(amfPointer&0x3F)
+	c.self = &pcfSelf{nfInstanceID: nfInstanceID, apiRoot: strings.TrimRight(apiRoot, "/"),
+		mcc: mcc, mnc: mnc, amfID: fmt.Sprintf("%06X", amfID)}
 }
 
 func (c *HTTPPCFClient) CreateUEPolicyAssociation(ctx context.Context, supi, servingPlmn string) (string, []byte, error) {
-	body, err := json.Marshal(map[string]any{
-		"supi":        supi,
-		"servingPlmn": servingPlmn,
-	})
-	if err != nil {
-		return "", nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: marshal: %w", err)
+	// PolicyAssociationRequest, TS 29.525 Table 5.6.2.3-1. suppFeat "0": no
+	// optional feature.
+	fields := map[string]any{"supi": supi, "suppFeat": "0"}
+	if c.self != nil {
+		fields["notificationUri"] = c.self.apiRoot + amfsbi.UEPolicyCallbackPath + "/" + url.PathEscape(supi)
+		fields["guami"] = map[string]any{
+			"plmnId": map[string]string{"mcc": c.self.mcc, "mnc": c.self.mnc},
+			"amfId":  c.self.amfID,
+		}
+		fields["servingNfId"] = c.self.nfInstanceID
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"https://"+c.address+uePolicyCollection,
-		bytes.NewReader(body))
-	if err != nil {
-		return "", nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: new request: %w", err)
+	if len(servingPlmn) > 3 { // PlmnIdNid: 3-digit MCC then MNC
+		fields["servingPlmn"] = map[string]string{"mcc": servingPlmn[:3], "mnc": servingPlmn[3:]}
 	}
-	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.postUEPolicy(ctx, fields)
 	if err != nil {
-		return "", nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: %w", err)
+		return "", nil, err
+	}
+	// A PCF that predates the object form of servingPlmn answers 400 before it
+	// creates anything: repeat once without it. No other status is repeated.
+	if _, has := fields["servingPlmn"]; has && resp.StatusCode == http.StatusBadRequest {
+		var prob struct {
+			Cause         string `json:"cause"`
+			Detail        string `json:"detail"`
+			InvalidParams []any  `json:"invalidParams"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&prob)
+		_ = resp.Body.Close()
+		slog.WarnContext(ctx, "PCF rejected the UE policy association request - repeating without servingPlmn",
+			"nf", "AMF", "procedure", "UEPolicyDelivery", "interface", "N15", "direction", "OUT",
+			"supi", supi, "http_status", http.StatusBadRequest, "cause", prob.Cause,
+			"detail", prob.Detail, "invalid_params", prob.InvalidParams,
+			"spec_ref", "TS 29.525 §4.2.2.1")
+		delete(fields, "servingPlmn")
+		if resp, err = c.postUEPolicy(ctx, fields); err != nil {
+			return "", nil, err
+		}
 	}
 	defer resp.Body.Close()
 
@@ -2157,6 +2532,26 @@ func (c *HTTPPCFClient) CreateUEPolicyAssociation(ctx context.Context, supi, ser
 		}
 	}
 	return polAssoID, container, nil
+}
+
+// postUEPolicy sends one Npcf_UEPolicyControl_Create request.
+func (c *HTTPPCFClient) postUEPolicy(ctx context.Context, fields map[string]any) (*http.Response, error) {
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: marshal: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://"+c.address+uePolicyCollection,
+		bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: new request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("pcf: CreateUEPolicyAssociation: %w", err)
+	}
+	return resp, nil
 }
 
 // Npcf policy association collections (TS 29.525 §5.1 / TS 29.507 §5.1).

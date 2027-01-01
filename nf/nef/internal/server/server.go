@@ -264,6 +264,10 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = s.httpSrv.Shutdown(shutCtx)
 	}()
 
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if (s.cfg.SBI.TLS.CertFile == "") != (s.cfg.SBI.TLS.KeyFile == "") {
+		return errors.New("nef: server: cert_file and key_file must both be set")
+	}
 	if s.cfg.SBI.TLS.CertFile != "" {
 		cert, err := tls.LoadX509KeyPair(s.cfg.SBI.TLS.CertFile, s.cfg.SBI.TLS.KeyFile)
 		if err != nil {
@@ -274,7 +278,9 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("nef: server: load CA: %w", err)
 		}
 		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(caPEM)
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("nef: server: load CA: no PEM certificate in %q", s.cfg.SBI.TLS.CAFile)
+		}
 
 		tlsCfg := &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -536,10 +542,13 @@ func (s *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Request
 	pcfURI := pcfBaseURI(binding)
 	if pcfURI == "" {
 		log.Error("create: PCF binding has no usable endpoint",
-			"binding_id", binding.BindingID, "result", "FAILURE")
+			"binding_id", binding.BindingID, "result", "FAILURE",
+			"interface", "Nbsf", "direction", "IN",
+			"spec_ref", "TS 29.521 §5.6.2.2",
+		)
 		metrics.ProcedureTotal.WithLabelValues("NEF", "AsSessionWithQoSCreate", "FAILURE").Inc()
 		s.problem(w, http.StatusInternalServerError, "SYSTEM_FAILURE",
-			"PCF binding found but has no pcfFqdn or pcfIpEndPoints")
+			"PCF binding found but has no pcfFqdn and no pcfIpEndPoints entry with an address")
 		return
 	}
 

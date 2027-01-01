@@ -60,6 +60,7 @@ type ueReleaseProbe struct {
 	block         chan struct{} // when set, /modify waits for it to be closed before answering
 	blockRelease  chan struct{} // when set, /release waits for it to be closed before answering
 	releaseJSON   string        // body of a non-2xx /release answer
+	blocked       chan struct{} // when set, signalled as /modify starts waiting on block
 }
 
 func (p *ueReleaseProbe) handler() func(http.ResponseWriter, *http.Request, seppRecord) {
@@ -78,6 +79,9 @@ func (p *ueReleaseProbe) handler() func(http.ResponseWriter, *http.Request, sepp
 			}
 			p.mu.Unlock()
 			if p.block != nil && strings.HasSuffix(rec.Path, "/modify") {
+				if p.blocked != nil {
+					p.blocked <- struct{}{}
+				}
 				<-p.block
 			}
 			if p.blockRelease != nil && strings.HasSuffix(rec.Path, "/release") {

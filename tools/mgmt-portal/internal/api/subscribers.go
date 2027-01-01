@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -9,12 +10,32 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func (d Deps) handleListSubscribers(w http.ResponseWriter, r *http.Request) {
+// subscriberStore is the part of store.Store the subscriber routes use.
+type subscriberStore interface {
+	ListSubscribers(ctx context.Context) ([]store.Subscriber, error)
+	GetSubscriber(ctx context.Context, supi string) (*store.Subscriber, error)
+	UpsertSubscriber(ctx context.Context, sub store.SubscriberWrite, preserveSQN bool) error
+	DeleteSubscriber(ctx context.Context, supi string) error
+}
+
+// subscribers returns the subscriber store, or nil when there is none.
+func (d Deps) subscribers() subscriberStore {
+	if d.Subscribers != nil {
+		return d.Subscribers
+	}
 	if d.Store == nil {
+		return nil
+	}
+	return d.Store
+}
+
+func (d Deps) handleListSubscribers(w http.ResponseWriter, r *http.Request) {
+	st := d.subscribers()
+	if st == nil {
 		writeJSON(w, http.StatusOK, []store.Subscriber{})
 		return
 	}
-	subs, err := d.Store.ListSubscribers(r.Context())
+	subs, err := st.ListSubscribers(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -26,12 +47,13 @@ func (d Deps) handleListSubscribers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d Deps) handleGetSubscriber(w http.ResponseWriter, r *http.Request) {
-	if d.Store == nil {
+	st := d.subscribers()
+	if st == nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 	supi := chi.URLParam(r, "supi")
-	sub, err := d.Store.GetSubscriber(r.Context(), supi)
+	sub, err := st.GetSubscriber(r.Context(), supi)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -44,17 +66,22 @@ func (d Deps) handleGetSubscriber(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d Deps) handleCreateSubscriber(w http.ResponseWriter, r *http.Request) {
-	if d.Store == nil {
+	st := d.subscribers()
+	if st == nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
-	var sub store.Subscriber
+	var sub store.SubscriberWrite
 	if err := decodeJSON(r, &sub); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if sub.SUPI == "" || sub.K == "" || sub.OPc == "" {
 		writeError(w, http.StatusBadRequest, "supi, k, opc are required")
+		return
+	}
+	if err := sub.ValidateKeys(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if sub.AMF == "" {
@@ -77,7 +104,7 @@ func (d Deps) handleCreateSubscriber(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := d.Store.UpsertSubscriber(r.Context(), sub, false); err != nil {
+	if err := st.UpsertSubscriber(r.Context(), sub, false); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -87,19 +114,21 @@ func (d Deps) handleCreateSubscriber(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d Deps) handleUpdateSubscriber(w http.ResponseWriter, r *http.Request) {
-	if d.Store == nil {
+	st := d.subscribers()
+	if st == nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 	supi := chi.URLParam(r, "supi")
-	var sub store.Subscriber
+	var sub store.SubscriberWrite
 	if err := decodeJSON(r, &sub); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	sub.SUPI = supi
-	if sub.K == "" || sub.OPc == "" {
-		writeError(w, http.StatusBadRequest, "k and opc are required — an empty value would wipe the subscriber's key material")
+	// An empty or absent k or opc keeps the stored value (reads never return them).
+	if err := sub.ValidateKeys(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if sub.Slices == nil {
@@ -113,7 +142,11 @@ func (d Deps) handleUpdateSubscriber(w http.ResponseWriter, r *http.Request) {
 	// preserveSQN: the SQN advances on every authentication; writing back the
 	// value the form read would rewind it and break UERANSIM key derivation
 	// (SMC integrity failure). See UpsertSubscriber.
-	if err := d.Store.UpsertSubscriber(r.Context(), sub, true); err != nil {
+	if err := st.UpsertSubscriber(r.Context(), sub, true); err != nil {
+		if errors.Is(err, store.ErrSubscriberNotFound) {
+			writeError(w, http.StatusNotFound, "subscriber not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -189,12 +222,13 @@ func (d Deps) deregisterUE(ctx context.Context, supi string) bool {
 }
 
 func (d Deps) handleDeleteSubscriber(w http.ResponseWriter, r *http.Request) {
-	if d.Store == nil {
+	st := d.subscribers()
+	if st == nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 	supi := chi.URLParam(r, "supi")
-	if err := d.Store.DeleteSubscriber(r.Context(), supi); err != nil {
+	if err := st.DeleteSubscriber(r.Context(), supi); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

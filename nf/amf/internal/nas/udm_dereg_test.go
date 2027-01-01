@@ -84,7 +84,7 @@ func (s *udmDeregSender) SendDownlinkNASTransport(ue *amfctx.UEContext, pdu []by
 	}
 	return s.recSender.SendDownlinkNASTransport(ue, pdu)
 }
-func (s *udmDeregSender) DeleteSMContext(_ context.Context, ref string) error {
+func (s *udmDeregSender) ReleaseSMContext(_ context.Context, ref string, _ SMContextReleaseData) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.smDel = append(s.smDel, ref)

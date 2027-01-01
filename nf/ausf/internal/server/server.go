@@ -14,12 +14,14 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -314,16 +316,30 @@ type Config struct {
 	}
 }
 
-func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+// loadTLSConfig builds the SBI server TLS configuration: mutual TLS (SBA is
+// always mTLS) - every client must present a certificate signed by caFile
+// (sbi.tls.ca_file). NextProtos is set here, before http2.ConfigureServer runs
+// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
+func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("cert/key not configured")
+		return nil, errors.New("ausf: server: cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ausf: server: load TLS cert: %w", err)
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("ausf: server: load CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("ausf: server: load CA: no PEM certificate in %q", caFile)
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
 		KeyLogWriter: sbi.OpenKeyLogWriter(),
@@ -355,9 +371,10 @@ func New(cfg Config, udm UDMClient, authStore aka.AuthStore, logger *slog.Logger
 
 	// Load TLS config
 	var tlsCfg *tls.Config
-	if cfg.TLS.CertFile != "" && cfg.TLS.KeyFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if cfg.TLS.CertFile != "" || cfg.TLS.KeyFile != "" {
 		var err error
-		tlsCfg, err = loadTLSConfig(cfg.TLS.CertFile, cfg.TLS.KeyFile)
+		tlsCfg, err = loadTLSConfig(cfg.TLS.CertFile, cfg.TLS.KeyFile, cfg.TLS.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("load TLS config: %w", err)
 		}

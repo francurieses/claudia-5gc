@@ -24,12 +24,14 @@ PCF 9106, UPF 9107, NSSF 9109, SMSF 9110, BSF 9111, NEF 9112, LMF 9113). Main fa
 | `fivegc_ng_reset_ues_released_total{nf,reset_type}` | UEs released by a gNB-initiated NG Reset (`all` / `partial`) |
 | `fivegc_nas_messages_total`, `fivegc_ngap_messages_total` | NAS / NGAP message counts |
 | `fivegc_authentication_total` | authentication attempts and results |
+| `fivegc_amf_overload_active`, `fivegc_amf_overload_rejects_total{procedure}` | AMF overload state and registrations rejected because of it |
 | `fivegc_pdu_session_total`, `fivegc_pdu_sessions_active` | PDU session events and gauge |
 | `fivegc_ue_registered`, `fivegc_ue_registered_by_slice` | registered UEs (total / per S-NSSAI) |
 | `fivegc_handover_total{ho_type,result}` | Xn / N2 handovers |
 | `fivegc_nf_instances_registered` | NF instances registered at the NRF |
 | `fivegc_upf_gtp_bytes_total`, `fivegc_upf_gtp_packets_total`, `fivegc_upf_packet_drops_total{reason}` | UPF data plane |
 | `fivegc_upf_pfcp_sessions_active` | UPF PFCP sessions |
+| `fivegc_smf_pdu_sessions_held` | PDU sessions held while the SMF waits to re-associate with the UPF; non-zero for long means a long UPF outage |
 
 ## Grafana dashboards
 

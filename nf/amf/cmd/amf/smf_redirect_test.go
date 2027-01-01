@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	amfctx "github.com/francurieses/claudia-5gc/nf/amf/internal/context"
+	nasmsg "github.com/francurieses/claudia-5gc/nf/amf/internal/nas"
 	"github.com/francurieses/claudia-5gc/shared/sbi"
 )
 
@@ -112,11 +113,11 @@ func TestHTTPSMFClient_FollowsRedirect(t *testing.T) {
 		}
 	})
 
-	t.Run("DeleteSMContext keeps method", func(t *testing.T) {
+	t.Run("ReleaseSMContext legacy DELETE keeps method", func(t *testing.T) {
 		a, b, c := redirectingSMFs(t, http.StatusTemporaryRedirect, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		})
-		if err := c.DeleteSMContext(t.Context(), "ctx-1"); err != nil {
+		if err := c.ReleaseSMContext(t.Context(), "ctx-1", nasmsg.SMContextReleaseData{}); err != nil {
 			t.Fatal(err)
 		}
 		ga, gb := a.got(), b.got()

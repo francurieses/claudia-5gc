@@ -163,6 +163,8 @@ func (r *recordingPCFClient) lastDelete() pcfDeleteRecord {
 type mockBSFEntry struct {
 	statusCode int
 	binding    *nefserver.PcfBinding
+	// raw, when set, is the 200 body written verbatim (instead of binding).
+	raw []byte
 }
 
 // mockBSFServer is a lightweight httptest server that mimics
@@ -214,6 +216,10 @@ func newMockBSF() *mockBSFServer {
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		if entry.raw != nil {
+			_, _ = w.Write(entry.raw)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(entry.binding)
 	})
 
@@ -924,6 +930,9 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 		c.mockPCFReceivedPOSTWithUeAndQoS)
 	sc.Step(`^the mock PCF received a POST to "([^"]+/delete)"$`,
 		c.mockPCFReceivedDELETE)
+
+	// pcf_binding_endpoint.feature
+	c.registerPCFBindingEndpointSteps(sc)
 }
 
 // extractScsAsId parses the scsAsId path segment from a URL path of the form

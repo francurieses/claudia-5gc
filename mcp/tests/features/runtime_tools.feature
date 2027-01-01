@@ -159,12 +159,12 @@ Feature: MCP runtime parameter tools for AMF timers, QoS overrides and subscribe
     And the audit log has an entry for "subscriber_profile_update" with outcome "dry_run"
     And the output contains neither "00112233445566778899aabbccddeeff" nor "ffeeddccbbaa99887766554433221100"
 
-  Scenario: subscriber_profile_update with confirm true merges the allowlisted fields and carries the keys through the PUT
+  Scenario: subscriber_profile_update with confirm true merges the allowlisted fields and sends no key fields in the PUT
     Given the portal mock holds subscriber "imsi-001010000000001" with k "00112233445566778899aabbccddeeff", opc "ffeeddccbbaa99887766554433221100", ambr_ul "50000" and ambr_dl "100000"
     And the portal mock accepts PUT "/api/v1/subscribers/imsi-001010000000001" reporting deregistered true
     When I call "subscriber_profile_update" with arguments {"supi":"imsi-001010000000001","fields":{"ambr_dl":"200 Mbps"},"confirm":true}
     Then the call succeeds
-    And the portal mock received exactly 1 PUT to "/api/v1/subscribers/imsi-001010000000001" with ambr_dl 200000 kbps and the stored k and opc unchanged
+    And the portal mock received exactly 1 PUT to "/api/v1/subscribers/imsi-001010000000001" with ambr_dl 200000 kbps and no k, opc or sqn in the body
     And the result field "updated" is true
     And the result field "deregistered" is true
     And the result field "previous" contains "100000"

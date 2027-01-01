@@ -30,6 +30,9 @@ const (
 	DefaultT3560Secs = 6
 	// DefaultT3570Secs is the default T3570 (IDENTITY REQUEST supervision).
 	DefaultT3570Secs = 6
+	// DefaultT3555Secs is the default T3555 (CONFIGURATION UPDATE COMMAND
+	// supervision). Ref: TS 24.501 §10.2 Table 10.2.2
+	DefaultT3555Secs = 6
 )
 
 // Bounds of the runtime-changeable NAS common-procedure timers (lab limits; the
@@ -61,6 +64,9 @@ type Values struct {
 	// T3570Secs supervises IDENTITY REQUEST; 0 means DefaultT3570Secs.
 	// Ref: TS 24.501 §5.4.3.6, §10.2 Table 10.2.2.
 	T3570Secs int
+	// T3555Secs supervises the CONFIGURATION UPDATE COMMAND of a subscription
+	// change; 0 means DefaultT3555Secs. Ref: TS 24.501 §5.4.4.6, §10.2.
+	T3555Secs int
 }
 
 func secsOrDefault(v, def int) time.Duration {
@@ -121,3 +127,6 @@ func (s *Store) Reset() { s.Set(s.base) }
 
 // T3512Secs returns the effective T3512 in seconds.
 func (s *Store) T3512Secs() int { return s.cur.Load().T3512Secs }
+
+// T3555 returns the T3555 duration (TS default when unset).
+func (v Values) T3555() time.Duration { return secsOrDefault(v.T3555Secs, DefaultT3555Secs) }

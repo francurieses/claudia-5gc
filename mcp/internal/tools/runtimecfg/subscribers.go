@@ -237,20 +237,15 @@ func rejectUnknownArgs(top map[string]json.RawMessage, allowed ...string) *mcper
 	return nil
 }
 
-// recordSecrets returns the secret field values (k, opc, op, sqn) of a portal record.
-func recordSecrets(rec map[string]any) []string {
-	var out []string
-	for key, v := range rec {
-		lk := strings.ToLower(key)
+// dropSecrets removes the secret fields (k, opc, op, sqn) from a portal record.
+func dropSecrets(rec map[string]any) {
+	for key := range rec {
 		for _, sk := range secretKeys {
-			if lk == sk {
-				if sv, ok := v.(string); ok && sv != "" {
-					out = append(out, sv)
-				}
+			if strings.EqualFold(key, sk) {
+				delete(rec, key)
 			}
 		}
 	}
-	return out
 }
 
 // errSubscriberExists is the refusal of subscriber_provision for a known SUPI. The
@@ -288,7 +283,7 @@ func (subscriberProfileUpdateTool) Risk() registry.Risk { return registry.Disrup
 func (subscriberProfileUpdateTool) Description() string {
 	return "Change the non-key profile of one subscriber: ambr_ul, ambr_dl (BitRate strings such as \"100 Mbps\") " +
 		"and/or slices ([{sst, sd, dnn}]). The keys and identity (k, opc, op, sqn, amf) cannot be changed here: " +
-		"they are carried through unchanged and never shown. The portal writes the whole record and then deregisters " +
+		"the portal keeps the stored values and they are never shown. The portal writes the whole record and then deregisters " +
 		"the UE, which must re-register (network-initiated deregistration with re-registration required). The " +
 		"dry-run shows the redacted current record and the changes. " +
 		"Spec: TS 23.502 §4.2.2.3.3, TS 29.505 (subscription data), TS 29.571 §5.5.2."
@@ -394,36 +389,30 @@ func (t subscriberProfileUpdateTool) Invoke(ctx context.Context, in json.RawMess
 	if perr != nil {
 		return nil, perr
 	}
-	raw, status, err := t.d.Portal.GetUnredacted(ctx, subscriberPath(a.supi))
+	previous, err := t.d.Portal.Get(ctx, subscriberPath(a.supi), nil)
+	if err != nil {
+		var se *clients.PortalStatusError
+		if errors.As(err, &se) {
+			// The body of a failed read is not echoed.
+			return nil, portalFailure("subscriber_profile_update", se.Status, nil)
+		}
+		return nil, mcperr.ToolError(fmt.Errorf("subscriber_profile_update: %w", err), nil)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(previous, &rec); err != nil || rec == nil {
+		return nil, mcperr.New(mcperr.CodeToolError, "subscriber_profile_update: portal record is not a JSON object", nil)
+	}
+	// The portal never returns K or OPc and keeps the stored value of an absent key;
+	// it also keeps the SQN of the database. Send none of them, so a redaction
+	// placeholder can never be written.
+	dropSecrets(rec)
+	a.prof.apply(rec)
+	body, status, err := t.d.Portal.Send(ctx, http.MethodPut, subscriberPath(a.supi), rec)
 	if err != nil {
 		return nil, mcperr.ToolError(fmt.Errorf("subscriber_profile_update: %w", err), nil)
 	}
 	if status < 200 || status > 299 {
-		// The body of a failed read is not echoed: it is unredacted portal output.
-		return nil, portalFailure("subscriber_profile_update", status, nil)
-	}
-	var rec map[string]any
-	if err := json.Unmarshal(raw, &rec); err != nil || rec == nil {
-		return nil, mcperr.New(mcperr.CodeToolError, "subscriber_profile_update: portal record is not a JSON object", nil)
-	}
-	k, _ := rec["k"].(string)
-	opc, _ := rec["opc"].(string)
-	if k == "" || opc == "" {
-		return nil, mcperr.New(mcperr.CodeToolError,
-			"subscriber_profile_update: the portal record has no k/opc, the whole-record update cannot be sent", nil)
-	}
-	secrets := recordSecrets(rec)
-	previous, rerr := clients.Redact(raw)
-	if rerr != nil {
-		return nil, mcperr.New(mcperr.CodeToolError, "subscriber_profile_update: cannot redact the portal record", nil)
-	}
-	a.prof.apply(rec)
-	body, status, err := t.d.Portal.Send(ctx, http.MethodPut, subscriberPath(a.supi), rec)
-	if err != nil {
-		return nil, mcperr.ToolError(errors.New(scrub(fmt.Sprintf("subscriber_profile_update: %v", err), secrets...)), nil)
-	}
-	if status < 200 || status > 299 {
-		return nil, portalFailure("subscriber_profile_update", status, body, secrets...)
+		return nil, portalFailure("subscriber_profile_update", status, body)
 	}
 	var resp map[string]any
 	_ = json.Unmarshal(body, &resp)

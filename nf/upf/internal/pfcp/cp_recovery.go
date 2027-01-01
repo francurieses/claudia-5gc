@@ -1,28 +1,126 @@
 package pfcp
 
-// cp_recovery.go — UPF-side detection of a restarted CP function (SMF).
+// cp_recovery.go — UPF-side handling of the sessions of a CP function (SMF)
+// that re-establishes its PFCP association or restarts.
 //
-// The UPF remembers the Recovery Time Stamp (RTS) each CP peer advertised in
-// its last Association Setup Request / Heartbeat Request. When a later message
-// from the same peer carries a *later* RTS, the CP function has restarted and
-// has lost every PFCP session it owned, so the UPF deletes all sessions of that
-// peer (otherwise they stay orphaned forever). An equal RTS keeps the sessions;
-// an older RTS is a stale/reordered message and is ignored.
-// Ref: TS 29.244 §6.2.6 (Heartbeat Procedure / restart detection), §7.4.4.1,
-// TS 23.007 §19A (restoration procedures).
+// Association Setup: a request for a Node ID that already has an association
+// overwrites it and deletes the sessions of the existing association,
+// regardless of the Recovery Time Stamp (RTS). PFCP session retention is not
+// supported. Ref: TS 29.244 §6.2.6.2.2.
+//
+// Heartbeat: an RTS later than the stored one means the CP function restarted,
+// so its sessions are deleted; an equal RTS keeps them; an older RTS is a
+// stale/reordered message and is ignored. Ref: TS 29.244 §6.2.2,
+// TS 23.007 §19A.
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"time"
 
 	pfcpie "github.com/wmnsk/go-pfcp/ie"
+	pfcpmsg "github.com/wmnsk/go-pfcp/message"
 
 	"github.com/francurieses/claudia-5gc/shared/observability/metrics"
 	"github.com/francurieses/claudia-5gc/shared/pfcpx"
 )
 
-const specCPRestart = "TS 29.244 §6.2.6, §7.4.4.1"
+const (
+	specCPRestart = "TS 29.244 §6.2.2; TS 23.007 §19A"
+	specCPReassoc = "TS 29.244 §6.2.6.2.2"
+)
+
+// assocRetransmissionWindow is how long an accepted Association Setup Request
+// is remembered to recognise its retransmissions. T1 and N1 are implementation
+// specific (TS 29.244 §6.4); this covers the SMF default of T1=3 s, N1=3 with
+// margin.
+const assocRetransmissionWindow = 30 * time.Second
+
+// assocTxn identifies an Association Setup Request transaction: requests are
+// matched on sequence number, IP address and UDP port (TS 29.244 §6.4).
+type assocTxn struct {
+	addr string
+	seq  uint32
+}
+
+// assocSeen is the content and expiry of an accepted Association Setup Request.
+type assocSeen struct {
+	msg     []byte
+	expires time.Time
+}
+
+// assocRetransmission reports whether req is a retransmission of an already
+// accepted Association Setup Request (same source, sequence number and
+// content, TS 29.244 §6.4), and remembers it otherwise. A retransmission must
+// only be answered again: acting on it would delete sessions established after
+// the original request.
+func (s *Server) assocRetransmission(raddr *net.UDPAddr, req *pfcpmsg.AssociationSetupRequest) bool {
+	msg := make([]byte, req.MarshalLen())
+	if err := req.MarshalTo(msg); err != nil {
+		return false
+	}
+	key := assocTxn{addr: raddr.String(), seq: req.Sequence()}
+	now := time.Now()
+
+	s.cpMu.Lock()
+	defer s.cpMu.Unlock()
+	for k, v := range s.cpAssocSeen {
+		if now.After(v.expires) {
+			delete(s.cpAssocSeen, k)
+		}
+	}
+	if prev, ok := s.cpAssocSeen[key]; ok && bytes.Equal(prev.msg, msg) {
+		return true
+	}
+	s.cpAssocSeen[key] = assocSeen{msg: msg, expires: now.Add(assocRetransmissionWindow)}
+	return false
+}
+
+// establishCPAssociation records the association of a CP peer. When one
+// already exists for the Node ID it is overwritten and every session of that
+// peer is deleted, whatever the RTS; the stored RTS follows the new request.
+// It returns the number of sessions deleted and must complete before the
+// Association Setup Response is sent. Ref: TS 29.244 §6.2.6.2.2.
+func (s *Server) establishCPAssociation(peer string, rtsIE, retentionIE *pfcpie.IE) int {
+	if peer == "" {
+		return 0
+	}
+	if retentionIE != nil {
+		s.logger.Warn("PFCP Session Retention Information ignored: retention not supported, PSREI not set",
+			"procedure", "PfcpNodeRecovery", "interface", "N4", "direction", "IN",
+			"peer", peer, "spec_ref", specCPReassoc)
+	}
+	var rts time.Time
+	if rtsIE != nil {
+		if v, err := rtsIE.RecoveryTimeStamp(); err == nil {
+			rts = v.UTC().Truncate(time.Second)
+		}
+	}
+
+	s.cpMu.Lock()
+	_, existing := s.cpAssoc[peer]
+	s.cpAssoc[peer] = struct{}{}
+	old := s.cpPeerRTS[peer]
+	if rts.IsZero() {
+		delete(s.cpPeerRTS, peer)
+	} else {
+		s.cpPeerRTS[peer] = rts
+	}
+	s.cpMu.Unlock()
+
+	if !existing {
+		s.logger.Info("PFCP CP association established", "peer", peer,
+			"rts", rts.Format(time.RFC3339), "spec_ref", specCPReassoc)
+		return 0
+	}
+	n := s.purgeCPSessions(peer)
+	s.logger.Warn("PFCP CP association overwritten, sessions deleted",
+		"procedure", "PfcpNodeRecovery", "interface", "N4", "direction", "IN",
+		"peer", peer, "old_rts", old.Format(time.RFC3339), "new_rts", rts.Format(time.RFC3339),
+		"sessions_deleted", n, "result", "OK", "spec_ref", specCPReassoc)
+	return n
+}
 
 // cpPeerKey identifies a CP function: its Node ID when known, else the
 // source IP of the PFCP message.
@@ -38,10 +136,10 @@ func cpPeerKey(nodeID *pfcpie.IE, raddr *net.UDPAddr) string {
 	return ""
 }
 
-// observeCPPeerRTS records the RTS advertised by a CP peer and, when it is
-// later than the stored one, deletes every session owned by that peer. It
+// observeCPPeerRTS records the RTS advertised in a Heartbeat Request and, when
+// it is later than the stored one, deletes every session owned by that peer. It
 // returns the number of sessions purged.
-func (s *Server) observeCPPeerRTS(peer string, rtsIE *pfcpie.IE, source string) int {
+func (s *Server) observeCPPeerRTS(peer string, rtsIE *pfcpie.IE) int {
 	if peer == "" || rtsIE == nil {
 		return 0
 	}
@@ -61,19 +159,19 @@ func (s *Server) observeCPPeerRTS(peer string, rtsIE *pfcpie.IE, source string) 
 	switch {
 	case !known:
 		s.logger.Info("PFCP CP peer RTS baseline", "peer", peer, "rts", rts.Format(time.RFC3339),
-			"source", source, "spec_ref", specCPRestart)
+			"spec_ref", specCPRestart)
 		return 0
 	case rts.After(old):
 		n := s.purgeCPSessions(peer)
 		s.logger.Warn("PFCP CP peer restart detected, sessions deleted",
 			"procedure", "PfcpNodeRecovery", "interface", "N4", "direction", "IN",
 			"peer", peer, "old_rts", old.Format(time.RFC3339), "new_rts", rts.Format(time.RFC3339),
-			"sessions_deleted", n, "source", source, "result", "OK", "spec_ref", specCPRestart)
+			"sessions_deleted", n, "source", "heartbeat_request", "result", "OK", "spec_ref", specCPRestart)
 		return n
 	case rts.Before(old):
 		s.logger.Warn("PFCP CP peer sent older RTS, ignored", "peer", peer,
 			"old_rts", old.Format(time.RFC3339), "rts", rts.Format(time.RFC3339),
-			"source", source, "spec_ref", specCPRestart)
+			"source", "heartbeat_request", "spec_ref", specCPRestart)
 	}
 	return 0
 }

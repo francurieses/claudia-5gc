@@ -30,6 +30,7 @@ import (
 	"github.com/ishidawataru/sctp"
 
 	amfctx "github.com/francurieses/claudia-5gc/nf/amf/internal/context"
+	"github.com/francurieses/claudia-5gc/nf/amf/internal/overload"
 	"github.com/francurieses/claudia-5gc/nf/amf/internal/timercfg"
 	"github.com/francurieses/claudia-5gc/shared/capability"
 	"github.com/francurieses/claudia-5gc/shared/logging"
@@ -86,30 +87,37 @@ func rejectForUnknownTMSI(msgType nas.MessageType, typeKnown bool) (pdu []byte, 
 // types keep the existing reject (#10 per TS 24.501 §5.5.1.3.8).
 // Ref: TS 24.501 §4.4.5, §9.11.3.7; TS 23.502 §4.2.2.2.2 step 6.
 func unknownTMSIStartsFreshRegistration(pdu []byte) bool {
+	rt, ok := peekRegistrationType(pdu)
+	return ok && (rt == nas.RegistrationTypeInitial || rt == nas.RegistrationTypeEmergency)
+}
+
+// peekRegistrationType reads the 5GS registration type from the cleartext part
+// of an initial REGISTRATION REQUEST; false for anything else or unreadable.
+// Ref: TS 24.501 §4.4.5, §9.11.3.7
+func peekRegistrationType(pdu []byte) (nas.RegistrationType, bool) {
 	// A ciphered message (SHT 2/4) has no readable inner header; never infer
 	// the registration type from it (TS 24.501 §4.4.5).
 	if len(pdu) < 2 {
-		return false
+		return 0, false
 	}
 	switch nas.SecurityHeaderType(pdu[1] & 0x0F) {
 	case nas.SecurityHeaderPlainNAS, nas.SecurityHeaderIntegrityProtected,
 		nas.SecurityHeaderIntegrityProtectedWithNewSC:
 	default:
-		return false
+		return 0, false
 	}
 	mt, ok := nas.PeekMessageType(pdu)
 	if !ok || mt != nas.MsgTypeRegistrationRequest {
-		return false
+		return 0, false
 	}
 	off := 3 // plain: EPD | SHT | MT | ...
 	if nas.SecurityHeaderType(pdu[1]&0x0F) != nas.SecurityHeaderPlainNAS {
 		off = 10 // EPD | SHT | MAC(4) | SN | EPD | SHT | MT | ...
 	}
 	if len(pdu) <= off {
-		return false
+		return 0, false
 	}
-	rt := nas.RegistrationType(pdu[off] & 0x07)
-	return rt == nas.RegistrationTypeInitial || rt == nas.RegistrationTypeEmergency
+	return nas.RegistrationType(pdu[off] & 0x07), true
 }
 
 // nasMessageTypeName renders a peeked 5GMM message type for logging. Only the
@@ -227,7 +235,7 @@ const (
 	ProcHandoverNotification       ProcedureCode = 11 // HandoverNotify (target gNB → AMF, step 5)
 	ProcHandoverPreparation        ProcedureCode = 12 // HandoverRequired (src→AMF) + HandoverCommand (AMF→src)
 	ProcHandoverResourceAllocation ProcedureCode = 13 // HandoverRequest (AMF→tgt) + HandoverRequestAck (tgt→AMF)
-	ProcUEContextModification      ProcedureCode = 26
+	ProcUEContextModification      ProcedureCode = 40
 	ProcNGReset                    ProcedureCode = 20
 	// UE Radio Capability Info Indication (gNB→AMF, InitiatingMessage, class 2).
 	// Sent after the UE context is established so the AMF can store the UE's radio
@@ -318,6 +326,9 @@ type GNBContext struct {
 	// time, or by SetTransportForTest; read it through remoteAddrString.
 	addr string
 
+	// Overload control state, guarded by mu (overload.go).
+	ovl gnbOverload
+
 	// Registry fields exposed through GNBSnapshots (see gnb_registry.go).
 	// RemoteAddrs/RemotePort are stored as strings at connect time so snapshots
 	// never touch Conn (nil in unit tests).
@@ -376,6 +387,48 @@ type AMFConfig struct {
 	AMFID    byte
 	// SNSSAIs is the list of slices this AMF serves, advertised in NG Setup Response.
 	SNSSAIs []amfctx.SNSSAISubscribed
+	// ServedTACs is the set of TACs this AMF serves (with MCC/MNC, the served set
+	// checked at NG Setup). Empty = no TAC filtering (PLMN check only).
+	// Ref: TS 38.413 §8.7.1.3; TS 23.501 §5.3.2.3.
+	ServedTACs []uint32
+}
+
+// ngSetupUnservedTimeToWait is the Time to Wait sent in an NG SETUP FAILURE for a
+// gNB none of whose Supported TAs is served: 10 s caps the retry rate at 6/min
+// while recovering quickly after the O&M fix. No 3GPP recommended value exists.
+// Ref: TS 38.413 §8.7.1.3, §9.3.1.56.
+const ngSetupUnservedTimeToWait = ngapType.TimeToWaitPresentV10s
+
+// filterServedTAs keeps the Supported TA Items whose TAC is in cfg.ServedTACs (any
+// TAC when empty) and that broadcast the AMF PLMN; within a kept item only the
+// matching Broadcast PLMN entries are retained (an empty cfg.MCC disables the PLMN check). Ref: TS 38.413 §8.7.1.2, §8.7.1.4.
+func filterServedTAs(tas []SupportedTA, cfg AMFConfig) []SupportedTA {
+	var out []SupportedTA
+	for _, ta := range tas {
+		if len(cfg.ServedTACs) > 0 {
+			found := false
+			for _, t := range cfg.ServedTACs {
+				if t == ta.TAC {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		var plmns []PLMNSlice
+		for _, p := range ta.BroadcastPLMNs {
+			if cfg.MCC == "" || (p.MCC == cfg.MCC && p.MNC == cfg.MNC) {
+				plmns = append(plmns, p)
+			}
+		}
+		if len(plmns) == 0 {
+			continue
+		}
+		out = append(out, SupportedTA{TAC: ta.TAC, BroadcastPLMNs: plmns})
+	}
+	return out
 }
 
 // ---- Timer Config --------------------------------------------------------
@@ -510,12 +563,29 @@ type Server struct {
 	// logged; nil skips the call. Ref: TS 23.502 §4.9.1.3.3; TS 29.502 §5.2.2.3.4
 	onHandoverComplete HandoverCompleteHook
 
+	// onHandoverCancel sends hoState CANCELLED for one prepared PDU session of an aborted
+	// N2 handover; nil skips the call. Ref: TS 29.502 §5.2.2.3.4.4
+	onHandoverCancel HandoverCancelHook
+
+	// n2Tombstones keeps the AP IDs of aborted N2 handovers known towards their target
+	// (guarded by pendingN2HOMu). Ref: TS 38.413 §10.6
+	n2Tombstones map[n2TombKey][]*n2Tombstone
+	// failHandover*Build are test seams (handover_abort_seams.go); false in production.
+	failHandoverRequestBuild bool
+	failHandoverCommandBuild bool
+
 	// pendingN2HO tracks in-progress N2 handovers indexed by AMF UE NGAP ID.
-	// Created on HandoverRequired (step 1), consumed on HandoverNotify (step 5).
+	// Created on HandoverRequired (step 1), consumed on HandoverNotify (step 5) or an abort.
 	pendingN2HO map[int64]*n2HandoverState
 	// hoCompleteWG tracks the in-flight Handover Complete SMF calls (graceful tests/shutdown).
 	hoCompleteWG  sync.WaitGroup
 	pendingN2HOMu sync.Mutex
+
+	// ueMods tracks outstanding UE Context Modification requests by AMF UE NGAP
+	// ID (ue_context_modification.go); ueModGuardOverride is a test seam.
+	ueModMu            sync.Mutex
+	ueMods             map[int64]*ueModState
+	ueModGuardOverride time.Duration
 
 	// pendingLoc holds one pending LocationResult channel per AMF-UE-NGAP-ID.
 	// Inserted by SendLocationReportingControl; resolved (and deleted) by
@@ -529,6 +599,9 @@ type Server struct {
 	// Unmatched UL NRPPa PDUs (no pending entry) are logged as nrppa_orphan and dropped.
 	// Ref: TS 38.413 §8.17.3; TS 29.518 §5.2.2.6; TS 23.273 §7.2 step C.
 	pendingNRPPa sync.Map // map[int64]chan NRPPaResult
+
+	// setNoDelay is a test seam for enableNoDelay (nodelay.go); nil in production.
+	setNoDelay func(*sctp.SCTPConn) error
 
 	// timerCfg holds the timer durations for UE lifecycle management.
 	timerCfg TimerConfig
@@ -544,12 +617,17 @@ type Server struct {
 	// Ref: TS 38.413 §8.9; TS 23.041 §9.3.2.
 	pwsMu sync.Mutex
 	pws   map[PWSKey]*PWSBroadcast
+
+	// overload is nil when AMF overload control is off (overload.go).
+	overload     *overload.Controller
+	overloadWake chan struct{}
+	overloadTick time.Duration // overloadTickInterval, shortened by tests
 }
 
 // NewServer constructs the NGAP SCTP server. NASHandler can be nil and set later
 // via SetNASHandler to break the circular dependency AMF→NGAP→NAS→procedures.
 func NewServer(addr string, mgr *amfctx.Manager, nas NASHandler, cfg AMFConfig, logger *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		addr:        addr,
 		mgr:         mgr,
 		nasHandler:  nas,
@@ -558,8 +636,20 @@ func NewServer(addr string, mgr *amfctx.Manager, nas NASHandler, cfg AMFConfig, 
 		gnbs:        make(map[string]*GNBContext),
 		now:         time.Now,
 		pendingN2HO: make(map[int64]*n2HandoverState),
+		ueMods:      make(map[int64]*ueModState),
 		pws:         make(map[PWSKey]*PWSBroadcast),
+
+		overloadWake: make(chan struct{}, 1),
+		overloadTick: overloadTickInterval,
 	}
+	if mgr != nil {
+		// A removed UE takes its N2 handover and pending modification with it.
+		mgr.SetRemoveHook(func(ue *amfctx.UEContext) {
+			s.dropUEContextModification(ue)
+			s.abortN2OnUERemoved(ue)
+		})
+	}
+	return s
 }
 
 // WithRANProfiles installs the validated ngap.ran_profiles override table
@@ -591,7 +681,7 @@ func (s *Server) SetPDUSessionReleaseHandler(fn func(ctx context.Context, amfUEN
 
 // SetPDUSessionSetupFailureHandler registers a callback invoked per PDU session
 // the gNB failed to set up (FailedToSetupListSURes). Wire it to the SMF
-// DeleteSMContext client so the session's resources are freed.
+// ReleaseSMContext client so the session's resources are freed.
 // Ref: TS 38.413 §8.4.1, TS 23.502 §4.3.2.2.1 step 16
 func (s *Server) SetPDUSessionSetupFailureHandler(fn func(ctx context.Context, smContextRef string)) {
 	s.onPDUSessionSetupFailure = fn
@@ -721,14 +811,24 @@ func (s *Server) TimerConfigSnapshot() TimerConfig {
 // Ref: TS 24.501 §5.3.7.
 func (s *Server) mobileReachableDuration(ue *amfctx.UEContext) time.Duration {
 	if s.timers == nil {
-		return s.timerCfg.MobileReachable
+		return atLeastOverloadBackoff(s.timerCfg.MobileReachable, ue)
 	}
 	v := s.timers.Effective()
 	t3512 := v.T3512Secs
 	if sent := ue.T3512SentSecs; sent > t3512 { // caller holds ue.mu
 		t3512 = sent
 	}
-	return time.Duration(t3512+v.GuardSecs) * time.Second
+	return atLeastOverloadBackoff(time.Duration(t3512+v.GuardSecs)*time.Second, ue)
+}
+
+// atLeastOverloadBackoff lengthens the mobile reachable time to the T3346 value
+// sent to the UE; a disabled (zero) timer stays disabled. The caller holds ue.mu.
+// Ref: TS 24.501 §5.3.7; TS 23.501 §5.19.7.2
+func atLeastOverloadBackoff(d time.Duration, ue *amfctx.UEContext) time.Duration {
+	if d > 0 && ue.OverloadBackoff > d {
+		return ue.OverloadBackoff
+	}
+	return d
 }
 
 // implicitDetachDuration is the Implicit Detach duration, loaded at arm time.
@@ -896,6 +996,9 @@ func (s *Server) Start(ctx context.Context) error {
 		<-ctx.Done()
 		l.Close()
 	}()
+	if s.overload != nil {
+		go s.runOverloadControl(ctx)
+	}
 
 	for {
 		conn, err := l.AcceptSCTP()
@@ -908,6 +1011,37 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		go s.handleGNBConn(ctx, conn)
 	}
+}
+
+// releaseGNBUEs cleans up the UEs of an ended gNB association and returns their number.
+// The N2 handovers of the gNB are aborted before its UEs are collected: a UE being handed
+// over to it is still served by the source and keeps its sessions and context.
+func (s *Server) releaseGNBUEs(gnb *GNBContext) int {
+	s.abortN2OnGNBLoss(gnb)
+
+	// Collect all UEs still associated with this gNB:
+	// - CM-CONNECTED UEs (abrupt disconnect, never got UEContextRelease)
+	// - CM-IDLE UEs (went idle via UEContextRelease but gNB is now closing)
+	// Both sets need their PDU sessions released and UE contexts removed.
+	gnb.mu.Lock()
+	ues := make([]*amfctx.UEContext, 0, len(gnb.UEs)+len(gnb.IdleUEs))
+	for _, ue := range gnb.UEs {
+		ues = append(ues, ue)
+	}
+	for _, ue := range gnb.IdleUEs {
+		ues = append(ues, ue)
+	}
+	gnb.mu.Unlock()
+
+	// Release PDU sessions and remove context for all UEs.
+	// Use a fresh background context: the server ctx may already be cancelled.
+	if s.onGNBDisconnect != nil {
+		cleanCtx := context.Background()
+		for _, ue := range ues {
+			s.onGNBDisconnect(cleanCtx, ue)
+		}
+	}
+	return len(ues)
 }
 
 // handleGNBConn reads NGAP PDUs from a gNB connection.
@@ -933,6 +1067,9 @@ func (s *Server) handleGNBConn(ctx context.Context, conn *sctp.SCTPConn) {
 	log.Info("gNB connected", "direction", "IN", "interface", "N2")
 
 	addrs, port := remoteAddrParts(ra)
+	// Before the gNB is registered, so before anything can write to it.
+	s.enableNoDelay(ctx, log, conn)
+
 	gnb := &GNBContext{
 		Conn:        conn,
 		addr:        remoteAddr,
@@ -952,28 +1089,7 @@ func (s *Server) handleGNBConn(ctx context.Context, conn *sctp.SCTPConn) {
 	closeReason := GNBDisconnectReadError
 
 	defer func() {
-		// Collect all UEs still associated with this gNB:
-		// - CM-CONNECTED UEs (abrupt disconnect, never got UEContextRelease)
-		// - CM-IDLE UEs (went idle via UEContextRelease but gNB is now closing)
-		// Both sets need their PDU sessions released and UE contexts removed.
-		gnb.mu.Lock()
-		ues := make([]*amfctx.UEContext, 0, len(gnb.UEs)+len(gnb.IdleUEs))
-		for _, ue := range gnb.UEs {
-			ues = append(ues, ue)
-		}
-		for _, ue := range gnb.IdleUEs {
-			ues = append(ues, ue)
-		}
-		gnb.mu.Unlock()
-
-		// Release PDU sessions and remove context for all UEs.
-		// Use a fresh background context: the server ctx may already be cancelled.
-		if s.onGNBDisconnect != nil {
-			cleanCtx := context.Background()
-			for _, ue := range ues {
-				s.onGNBDisconnect(cleanCtx, ue)
-			}
-		}
+		cleaned := s.releaseGNBUEs(gnb)
 
 		// Mark any in-flight PWS broadcast/cancel entries for this gNB as
 		// failed so a dropped SCTP association doesn't leave them "pending"
@@ -990,7 +1106,7 @@ func (s *Server) handleGNBConn(ctx context.Context, conn *sctp.SCTPConn) {
 			"interface", "N2",
 			"spec_ref", "TS 38.412 §7",
 			"cause", closeReason,
-			"ues_cleaned_up", len(ues),
+			"ues_cleaned_up", cleaned,
 		)
 	}()
 
@@ -1076,6 +1192,10 @@ func (s *Server) dispatch(ctx context.Context, gnb *GNBContext, data []byte) {
 		if msg.Type == 1 { // SuccessfulOutcome
 			s.handlePDUSessionResourceModifyResponse(ctx, gnb, msg)
 		}
+	case ProcUEContextModification:
+		if msg.Type == 1 || msg.Type == 2 { // RESPONSE / FAILURE
+			s.handleUEContextModificationAnswer(ctx, gnb, msg, msg.Type == 2)
+		}
 	case ProcUEContextReleaseRequest:
 		if msg.Type == 0 { // InitiatingMessage from gNB
 			s.handleUEContextReleaseRequest(ctx, gnb, msg)
@@ -1108,6 +1228,12 @@ func (s *Server) dispatch(ctx context.Context, gnb *GNBContext, data []byte) {
 			}
 		}
 		log.Warn("Error Indication received from gNB", errIndFields...)
+		// ERROR INDICATION from the pending target fails the N2 handover preparation.
+		if errInd != nil && errInd.AMFUENGAPId != 0 {
+			s.abortN2OnErrorIndication(gnb, errInd.AMFUENGAPId)
+			s.failUEContextModificationOnErrorIndication(gnb, errInd.AMFUENGAPId,
+				errInd.CausePresent, errInd.CauseValue)
+		}
 	case ProcPathSwitchRequest:
 		if msg.Type == 0 { // InitiatingMessage from target gNB
 			s.handlePathSwitchRequest(ctx, gnb, msg)
@@ -1117,8 +1243,11 @@ func (s *Server) dispatch(ctx context.Context, gnb *GNBContext, data []byte) {
 			s.handleHandoverRequired(ctx, gnb, msg)
 		}
 	case ProcHandoverResourceAllocation:
-		if msg.Type == 1 { // SuccessfulOutcome: HandoverRequestAcknowledge from target gNB
+		switch msg.Type {
+		case 1: // SuccessfulOutcome: HandoverRequestAcknowledge from target gNB
 			s.handleHandoverRequestAcknowledge(ctx, gnb, msg)
+		case 2: // UnsuccessfulOutcome: HandoverFailure from target gNB
+			s.handleHandoverFailure(ctx, gnb, msg)
 		}
 	case ProcHandoverNotification:
 		if msg.Type == 0 { // InitiatingMessage: HandoverNotify from target gNB
@@ -1662,32 +1791,55 @@ func (s *Server) handleNGSetup(ctx context.Context, gnb *GNBContext, msg *Messag
 	log := s.logger.With(
 		"procedure", "NGSetup",
 		"interface", "N2",
+	)
+	// logIn carries the IN-side keys; OUT lines use log plus their own
+	// direction/message_type/spec_ref so no JSON key is emitted twice.
+	logIn := log.With(
 		"direction", "IN",
 		"message_type", "NGSetupRequest",
 		"spec_ref", "TS 38.413 §8.7.1",
 	)
 	req, ok := msg.Value.(*NGSetupRequest)
 	if !ok {
-		log.Error("NGSetupRequest body decode failed")
+		logIn.Error("NGSetupRequest body decode failed")
 		return
 	}
-	gnb.mu.Lock()
-	gnb.GlobalGNBID = req.GlobalRANNodeID
-	gnb.RANNode = req.RANNode
-	gnb.Name = req.RANNodeName
-	gnb.SupportedTAs = req.SupportedTAList
+	// NG Setup clears the AMF overload state at the gNB: no OVERLOAD START until
+	// this setup is answered. Ref: TS 38.413 §8.7.1.1
+	setupAnswered := true
+	if s.overload != nil {
+		s.beginOverloadNGSetup(gnb)
+		defer func() { s.endOverloadNGSetup(gnb, setupAnswered) }()
+	}
+	served := filterServedTAs(req.SupportedTAList, s.cfg)
 	effective, overridden := s.ranProfiles.Resolve(req.RANNode, req.RANNodeName, req.InferredRelease)
-	gnb.inferredRelease = clampRANRelease(req.InferredRelease)
-	gnb.release = effective
-	gnb.releaseOverride = overridden
-	gnb.mu.Unlock()
+	if len(served) == 0 {
+		// A new NG Setup erases the existing application-level configuration
+		// (TS 38.413 §8.7.1.2): drop stored TAs and leave NG_READY, so the gNB
+		// is neither paged nor listed as ready. Ref: TS 38.413 §8.7.1.3.
+		gnb.mu.Lock()
+		gnb.SupportedTAs = nil
+		if gnb.State == GNBStateNGReady {
+			gnb.State = GNBStateSCTPUp
+		}
+		gnb.mu.Unlock()
+	} else {
+		gnb.mu.Lock()
+		gnb.GlobalGNBID = req.GlobalRANNodeID
+		gnb.RANNode = req.RANNode
+		gnb.Name = req.RANNodeName
+		gnb.SupportedTAs = served
+		gnb.inferredRelease = clampRANRelease(req.InferredRelease)
+		gnb.release = effective
+		gnb.releaseOverride = overridden
+		gnb.mu.Unlock()
+	}
 
-	log.Info("NG Setup Request received",
+	logIn.Info("NG Setup Request received",
 		"gnb_name", req.RANNodeName,
 		"gnb_id", req.RANNode.IDString(),
-		"result", "OK",
 	)
-	log.Info("gNB release capability",
+	logIn.Info("gNB release capability",
 		"gnb_name", req.RANNodeName,
 		"gnb_id", req.RANNode.IDString(),
 		"inferred_release", clampRANRelease(req.InferredRelease).String(),
@@ -1697,17 +1849,44 @@ func (s *Server) handleNGSetup(ctx context.Context, gnb *GNBContext, msg *Messag
 		// spec_ref is inherited from log (TS 38.413 §8.7.1); the IE→release
 		// table is TS 38.413 §9.2.6.1 / §9.4.4 (see ran_release.go).
 	)
+	if len(served) == 0 {
+		// No Supported TA Item is served: NG SETUP FAILURE, gNB stays SCTP_UP.
+		// Ref: TS 38.413 §8.7.1.3, §8.7.1.4, §9.3.1.2.
+		log.Warn("NG Setup rejected: no served TA in Supported TA List",
+			"direction", "OUT", "message_type", "NGSetupFailure",
+			"gnb_name", req.RANNodeName, "gnb_id", req.RANNode.IDString(),
+			"tacs", taTACs(req.SupportedTAList), "result", "REJECT",
+			"cause", "unknown_plmn_or_snpn",
+			"spec_ref", "TS 38.413 §8.7.1.3, §8.7.1.4")
+		metrics.ProcedureTotal.WithLabelValues("AMF", "NGSetup", "FAILURE").Inc()
+		ttw := ngapType.TimeToWait{Value: ngSetupUnservedTimeToWait}
+		fail := BuildNGSetupFailureWithTimeToWait(ngapType.CausePresentMisc,
+			int64(ngapType.CauseMiscPresentUnknownPLMNOrSNPN), &ttw, req.NotifyCD)
+		if _, err := gnb.writeNGAP(fail); err != nil {
+			log.Error("send NG Setup Failure failed", "direction", "OUT", "message_type", "NGSetupFailure", "spec_ref", "TS 38.413 §8.7.1.3", "error", err, "result", "FAILURE")
+		}
+		return
+	}
+	if len(served) < len(req.SupportedTAList) {
+		log.Warn("NG Setup: unserved TAs dropped from the Supported TA List",
+			"direction", "IN", "message_type", "NGSetupRequest",
+			"gnb_name", req.RANNodeName, "dropped_tacs", droppedTACs(req.SupportedTAList, served),
+			"result", "OK", "spec_ref", "TS 38.413 §8.7.1.2")
+	}
 	log.Info("sending NG Setup Response",
 		"direction", "OUT",
 		"message_type", "NGSetupResponse",
+		"spec_ref", "TS 38.413 §8.7.1.2",
 	)
 
 	resp := BuildNGSetupResponseWithDiagnostics(s.cfg.Name, s.cfg.MCC, s.cfg.MNC,
 		s.cfg.RegionID, s.cfg.SetID, s.cfg.AMFID, s.cfg.SNSSAIs, req.NotifyCD)
 	if _, err := gnb.writeNGAP(resp); err != nil {
-		log.Error("send NG Setup Response failed", "error", err)
+		log.Error("send NG Setup Response failed", "direction", "OUT", "message_type", "NGSetupResponse", "spec_ref", "TS 38.413 §8.7.1.2", "error", err)
+		setupAnswered = false
 		return
 	}
+	metrics.ProcedureTotal.WithLabelValues("AMF", "NGSetup", "OK").Inc()
 	s.markGNBReady(gnb)
 }
 
@@ -1775,6 +1954,10 @@ func (s *Server) handleInitialUEMessage(ctx context.Context, gnb *GNBContext, ms
 		s.logger.Error("InitialUEMessage body decode failed")
 		return
 	}
+	// Counted first, so that the message crossing the threshold is itself subject
+	// to NAS rejection. Ref: TS 23.501 §5.19.5.2
+	s.overload.Observe()
+	initialInfo := &amfctx.InitialUEMessageInfo{RRCCause: req.RRCEstablishmentCause}
 
 	// Returning UE path: 5G-S-TMSI present AND NAS PDU is not a plain Initial
 	// Registration Request. UERANSIM always includes 5G-S-TMSI in InitialUEMessage
@@ -1834,10 +2017,12 @@ func (s *Server) handleInitialUEMessage(ctx context.Context, gnb *GNBContext, ms
 				// Update must derive a fresh KgNB and send ICS (TS 33.501 §6.8.1.2.1).
 				ue.Lock()
 				ue.NASOnNewN2Connection = true
+				ue.NASInitialUEMessage = initialInfo
 				ue.Unlock()
 				defer func() {
 					ue.Lock()
 					ue.NASOnNewN2Connection = false
+					ue.NASInitialUEMessage = nil
 					ue.Unlock()
 				}()
 				if err := s.nasHandler.HandleNASMessage(ctx, ue, nasPDU); err != nil {
@@ -1865,6 +2050,9 @@ func (s *Server) handleInitialUEMessage(ctx context.Context, gnb *GNBContext, ms
 				"spec_ref", "TS 23.502 §4.2.2.2.2 step 6",
 			)
 		} else {
+			if s.rejectUnknownTMSIForOverload(ctx, gnb, req) {
+				return
+			}
 			rejectPDU, rejectName, specRef := rejectForUnknownTMSI(msgType, typeKnown)
 			s.logger.Warn("initial NAS message: TMSI not found — rejecting",
 				"tmsi", fmt.Sprintf("%08x", *req.FiveGSTMSI),
@@ -1942,6 +2130,14 @@ func (s *Server) handleInitialUEMessage(ctx context.Context, gnb *GNBContext, ms
 	// the SCTP read loop for other UEs during registration bursts.
 	nasPDU := req.NASPdu
 	ue.EnqueueSerial(func() {
+		ue.Lock()
+		ue.NASInitialUEMessage = initialInfo
+		ue.Unlock()
+		defer func() {
+			ue.Lock()
+			ue.NASInitialUEMessage = nil
+			ue.Unlock()
+		}()
 		if err := s.nasHandler.HandleNASMessage(ctx, ue, nasPDU); err != nil {
 			log.Error("NAS handler error", "error", err)
 		}
@@ -2359,6 +2555,9 @@ func (s *Server) SendUEContextReleaseCommandForUEStrict(ue *amfctx.UEContext, ca
 		)
 		return ErrNoN2Association
 	}
+	// An N2 handover from this association ends with it (the SMF cancel is queued here,
+	// ahead of the AN release).
+	s.abortN2OnSourceRelease(gnb, ue.AMFUENGAPId, ue.RANUENGAPId)
 	if err := s.SendUEContextReleaseCommand(gnb, ue.AMFUENGAPId, ue.RANUENGAPId, causePresent, causeValue); err != nil {
 		return err
 	}
@@ -2423,7 +2622,10 @@ func (s *Server) SendPaging(ue *amfctx.UEContext) error {
 	// Prefer gNBs that advertise the UE's TAC.
 	var targets []*GNBContext
 	for _, g := range gnbs {
-		for _, ta := range g.SupportedTAs {
+		g.mu.Lock()
+		tas := append([]SupportedTA(nil), g.SupportedTAs...)
+		g.mu.Unlock()
+		for _, ta := range tas {
 			if ta.TAC == tai.TAC {
 				targets = append(targets, g)
 				break
@@ -2474,10 +2676,22 @@ func (s *Server) handleUEContextReleaseRequest(ctx context.Context, gnb *GNBCont
 		return
 	}
 
+	// A pending N2 handover ends when its source or target association is released,
+	// whether or not the UE context still exists.
+	s.abortN2OnSourceRelease(gnb, req.AMFUENGAPId, req.RANUENGAPId)
+	ownRelease := s.abortN2OnTargetReleaseRequest(gnb, req.AMFUENGAPId, req.RANUENGAPId)
+
 	ue, found := s.mgr.GetByNGAPId(req.AMFUENGAPId)
 	if !found {
 		s.logger.Warn("UEContextReleaseRequest: unknown AMF UE NGAP ID",
 			"amf_ue_ngap_id", req.AMFUENGAPId)
+		if ownRelease { // the handover abort left the release to this handler
+			if err := s.SendUEContextReleaseCommand(gnb, req.AMFUENGAPId, req.RANUENGAPId,
+				req.CausePresent, req.CauseValue); err != nil {
+				s.logger.Error("SendUEContextReleaseCommand failed",
+					"amf_ue_ngap_id", req.AMFUENGAPId, "error", err)
+			}
+		}
 		return
 	}
 
@@ -2511,6 +2725,12 @@ func (s *Server) handleUEContextReleaseComplete(ctx context.Context, gnb *GNBCon
 		return
 	}
 
+	// Release Complete of the target of an aborted N2 handover: checked first, both gNBs
+	// may use the same RAN UE NGAP ID.
+	if s.consumeN2ReleaseComplete(gnb, cpl.AMFUENGAPId, cpl.RANUENGAPId) {
+		return
+	}
+
 	// Source-side release after a completed N2 handover: the UE context was migrated to
 	// the target gNB by handleHandoverNotify, so this Release Complete confirms only the
 	// release of the old UE-associated logical NG connection. No CM-state change and no
@@ -2533,6 +2753,8 @@ func (s *Server) handleUEContextReleaseComplete(ctx context.Context, gnb *GNBCon
 		)
 		return
 	}
+
+	s.abortN2OnSourceRelease(gnb, cpl.AMFUENGAPId, cpl.RANUENGAPId) // backstop
 
 	// Move UE from UEs (CM-CONNECTED) to IdleUEs (CM-IDLE).
 	// We keep the UE in IdleUEs so that if the gNB SCTP connection closes before
@@ -2563,6 +2785,8 @@ func (s *Server) handleUEContextReleaseComplete(ctx context.Context, gnb *GNBCon
 	ue.UEAMBRSentToRAN = false // UE-associated NG connection released
 	pending := ue.PendingRemoval
 	ue.Unlock()
+	ue.ClearN2Release()
+	s.dropUEContextModification(ue)
 
 	// The registration supervision timer (T3550/T3560/T3570) must not keep
 	// retransmitting on a released N2 connection. A REGISTRATION ACCEPT still
@@ -2648,6 +2872,12 @@ func (s *Server) handleUEContextReleaseComplete(ctx context.Context, gnb *GNBCon
 		})
 	}
 
+	// Work waiting for this release (subscribed NSSAI change), after the
+	// deactivation queued above.
+	if f := ue.TakeN2ReleasedHook(); f != nil {
+		ue.EnqueueSerial(f)
+	}
+
 	// Start Mobile Reachable Timer: UE is now CM-IDLE. If it does not reconnect
 	// (Service Request or Periodic Registration) before this expires, the AMF
 	// will initiate implicit detach.
@@ -2686,6 +2916,13 @@ func (s *Server) SendUEContextReleaseCommand(gnb *GNBContext, amfUEID, ranUEID i
 		"ran_ue_ngap_id", ranUEID,
 		"spec_ref", "TS 38.413 §8.3.3",
 	)
+	// Recorded before the write so that nothing is started on a connection that
+	// is being released. Ref: TS 38.413 §8.3.3
+	if s.mgr != nil {
+		if ue, found := s.mgr.GetByNGAPId(amfUEID); found {
+			ue.MarkN2Release(gnb.remoteAddrString(), ranUEID)
+		}
+	}
 	_, err := gnb.writeNGAP(pdu)
 	return err
 }
@@ -2947,6 +3184,8 @@ type InitialUEMessage struct {
 	// AMF that allocated it. Ref: TS 38.413 §9.3.3.20, TS 23.003 §2.10.1.
 	FiveGSTMSISetID   uint16
 	FiveGSTMSIPointer byte
+	// RRCEstablishmentCause is nil when the IE is absent (TS 38.413 §9.3.1.111).
+	RRCEstablishmentCause *int64
 }
 
 // UplinkNASTransport holds decoded fields from an Uplink NAS Transport.
@@ -2982,4 +3221,28 @@ func (s *Server) lookupOwnTMSI(ctx context.Context, req *InitialUEMessage) (*amf
 		return nil, false
 	}
 	return s.mgr.GetByTMSI(*req.FiveGSTMSI)
+}
+
+// taTACs lists the TACs of a Supported TA List (for logs).
+func taTACs(tas []SupportedTA) []uint32 {
+	out := make([]uint32, 0, len(tas))
+	for _, t := range tas {
+		out = append(out, t.TAC)
+	}
+	return out
+}
+
+// droppedTACs lists the TACs of all that are absent from kept (for logs).
+func droppedTACs(all, kept []SupportedTA) []uint32 {
+	in := make(map[uint32]bool, len(kept))
+	for _, k := range kept {
+		in[k.TAC] = true
+	}
+	var out []uint32
+	for _, t := range all {
+		if !in[t.TAC] {
+			out = append(out, t.TAC)
+		}
+	}
+	return out
 }

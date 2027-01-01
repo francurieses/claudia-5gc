@@ -195,7 +195,12 @@ func (s *Server) Handler() http.Handler { return s.httpSrv.Handler }
 // plain h2c (tests only).
 func (s *Server) Start(ctx context.Context) error {
 	var tc *tls.Config
-	if f := s.cfg.SBI.TLS; f.CertFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	f := s.cfg.SBI.TLS
+	if (f.CertFile == "") != (f.KeyFile == "") {
+		return errors.New("sepp: server: cert_file and key_file must both be set")
+	}
+	if f.CertFile != "" {
 		cert, err := tls.LoadX509KeyPair(f.CertFile, f.KeyFile)
 		if err != nil {
 			return fmt.Errorf("sepp: server: load TLS cert: %w", err)

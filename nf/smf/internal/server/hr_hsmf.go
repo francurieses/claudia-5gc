@@ -251,7 +251,7 @@ func (s *Server) handleHsmfCreatePduSession(w http.ResponseWriter, r *http.Reque
 
 	// Strip the Operator Identifier before matching sm-data and the IP pools (TS 29.571 Dnn, TS 23.003 §9.1.2).
 	dnnNI := stripDNNOperatorID(req.DNN)
-	pool, poolDNN := s.hrPoolFor(dnnNI)
+	pool, poolDNN := s.poolForDNN(dnnNI)
 	if pool == nil {
 		reject(http.StatusForbidden, causeDNNNotSupported, fmt.Sprintf("DNN %q not served by this H-SMF", dnnNI), n1smCauseMissingOrUnknownDNN)
 		return
@@ -259,9 +259,17 @@ func (s *Server) handleHsmfCreatePduSession(w http.ResponseWriter, r *http.Reque
 	slice := SliceID{SST: uint8(req.SNSSAI.SST), SD: req.SNSSAI.SD}
 	psi := uint8(*req.PduSessionID)
 
+	// No PFCP Session Establishment without a current association: wait for it
+	// before allocating anything. Ref: TS 29.244 §6.2.6.2.1.
+	const noAssocDetail = "no PFCP association with the UPF"
+	if !s.waitAssociation(ctx) {
+		reject(http.StatusInternalServerError, causeSystemFailure, noAssocDetail, n1smCauseInsufficientResources)
+		return
+	}
+
 	unlockEst := s.lockEstablishment(req.SUPI, psi)
 	defer unlockEst()
-	s.releaseStaleSessions(ctx, log, req.SUPI, psi)
+	s.releaseStaleSessions(ctx, log, req.SUPI, psi, "", logging.CorrelationID(ctx))
 
 	// Subscription check at the home UDM with the HPLMN S-NSSAI (step 6 "SM subscription retrieval").
 	subQoS, serr := s.fetchHRSmData(ctx, base, req.SUPI, dnnNI, slice)
@@ -320,9 +328,22 @@ func (s *Server) handleHsmfCreatePduSession(w http.ResponseWriter, r *http.Reque
 	if pduReq != nil {
 		sess.Capability5GSM = pduReq.Capability5GSM
 	}
-	s.sessionMu.Lock()
-	s.sessions[ref] = sess
-	s.sessionMu.Unlock()
+	// The association may have been lost since the wait above: wait again, and
+	// on reject give back what this request allocated.
+	for !s.storeSessionIfAssociated(ref, sess) {
+		if s.waitAssociation(ctx) {
+			continue
+		}
+		if ip != nil {
+			pool.Release(ip)
+		}
+		if v6Prefix != nil {
+			v6Pool.Release(v6Prefix)
+		}
+		s.deleteSMPolicy(context.WithoutCancel(ctx), smPolicyID)
+		reject(http.StatusInternalServerError, causeSystemFailure, noAssocDetail, n1smCauseInsufficientResources)
+		return
+	}
 	metrics.PDUSessionsActive.WithLabelValues("SMF", poolDNN).Inc()
 
 	// N4 Establishment on the H-UPF: UL PDR on the N9 F-TEID, DL FAR FORW + OHC to vcnTunnelInfo.
@@ -336,7 +357,10 @@ func (s *Server) handleHsmfCreatePduSession(w http.ResponseWriter, r *http.Reque
 	// H-UPF N4 deletion, UE address, SM policy and context are all released locally.
 	rollback := func(reason string, rerr error) {
 		s.releaseSessionLocal(context.WithoutCancel(ctx), ref, sess, false)
-		derr := s.hrDeleteN4(ctx, base, sess)
+		var derr error
+		if !s.skipN4ForReleasing(sess, "HomeRoutedSessionDeletion") {
+			derr = s.hrDeleteN4(ctx, base, sess)
+		}
 		log.WarnContext(ctx, "H-SMF session rolled back: the V-SMF did not receive the 201", "direction", "OUT",
 			"result", "FAILURE", "reason", reason, "error", rerr, "n4_delete_error", derr, "pdu_session_ref", ref,
 			"seid", sess.SEID, "spec_ref", "TS 29.502 §5.2.2.7.1; TS 23.502 §4.3.4.3")
@@ -348,6 +372,13 @@ func (s *Server) handleHsmfCreatePduSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.sessionMu.Lock()
+	if sess.State == sessionStateReleasing {
+		// Held (UPF failure/restart) while being established: never overwrite it.
+		s.sessionMu.Unlock()
+		s.releaseSessionLocal(context.WithoutCancel(ctx), ref, sess, false)
+		reject(http.StatusInternalServerError, causeSystemFailure, "H-UPF lost during establishment", n1smCauseInsufficientResources)
+		return
+	}
 	sess.State = "ACTIVE"
 	created := s.buildPduSessionCreated(sess, grantedType)
 	s.sessionMu.Unlock()
@@ -420,10 +451,12 @@ func (s *Server) supiServedHere(supi string) bool {
 	return strings.HasPrefix(digits, s.cfg.PLMN.MCC+s.cfg.PLMN.MNC)
 }
 
-// hrPoolFor returns the IPv4 pool of the DNN (case-insensitive Network Identifier match) and the
+// poolForDNN returns the IPv4 pool of the DNN (case-insensitive Network Identifier match) and the
 // configured DNN name; nil when the DNN is not served. There is deliberately no fallback to the
-// "internet" pool: a roamer must not silently land on another DNN. Ref: TS 29.571 Dnn.
-func (s *Server) hrPoolFor(dnnNI string) (*IPPool, string) {
+// "internet" pool: neither a roamer (H-SMF) nor a local UE (SMF-015, TS 24.501 §6.4.1.4.1 #27) may
+// silently land on another DNN. Callers pass the Network Identifier (stripDNNOperatorID).
+// Ref: TS 29.571 Dnn.
+func (s *Server) poolForDNN(dnnNI string) (*IPPool, string) {
 	for name, p := range s.ipPools {
 		if strings.EqualFold(name, dnnNI) {
 			return p, name
@@ -438,27 +471,42 @@ type hrSubscribedEntry struct {
 		SST int    `json:"sst"`
 		SD  string `json:"sd"`
 	} `json:"singleNssai"`
-	DNNConfigurations map[string]struct {
-		QoSProfile struct {
-			FiveQI int `json:"5qi"`
-			ARP    struct {
-				PriorityLevel int    `json:"priorityLevel"`
-				PreemptCap    string `json:"preemptCap"`
-				PreemptVuln   string `json:"preemptVuln"`
-			} `json:"arp"`
-		} `json:"5gQosProfile"`
-		SessionAMBR struct {
-			Uplink   string `json:"uplink"`
-			Downlink string `json:"downlink"`
-		} `json:"sessionAmbr"`
-	} `json:"dnnConfigurations"`
+	DNNConfigurations map[string]smDNNConfig `json:"dnnConfigurations"`
+}
+
+// smDNNConfig is one DnnConfiguration of an sm-data entry (TS 29.503 §6.1.6.2.8).
+type smDNNConfig struct {
+	QoSProfile struct {
+		FiveQI int `json:"5qi"`
+		ARP    struct {
+			PriorityLevel int    `json:"priorityLevel"`
+			PreemptCap    string `json:"preemptCap"`
+			PreemptVuln   string `json:"preemptVuln"`
+		} `json:"arp"`
+	} `json:"5gQosProfile"`
+	SessionAMBR struct {
+		Uplink   string `json:"uplink"`
+		Downlink string `json:"downlink"`
+	} `json:"sessionAmbr"`
+}
+
+// qos converts the configuration into the subscribed default QoS; nil when it carries no 5QI.
+func (c smDNNConfig) qos() *subscribedQoS {
+	if c.QoSProfile.FiveQI == 0 {
+		return nil
+	}
+	q := &subscribedQoS{FiveQI: c.QoSProfile.FiveQI, ARPPriority: c.QoSProfile.ARP.PriorityLevel,
+		ARPPreemptCap: c.QoSProfile.ARP.PreemptCap, ARPPreemptVuln: c.QoSProfile.ARP.PreemptVuln}
+	q.AMBRULKbps, q.AMBRULMbps = parseAMBR(c.SessionAMBR.Uplink, 100_000, 100)
+	q.AMBRDLKbps, q.AMBRDLMbps = parseAMBR(c.SessionAMBR.Downlink, 100_000, 100)
+	return q
 }
 
 // fetchHRSmData checks the subscription at this SMF's own UDM (peers.udm = the home UDM) with the
 // HPLMN S-NSSAI and returns the subscribed default QoS (nil = subscribed without a QoS profile, the
 // operator default applies). 404 -> 403 SUBSCRIPTION_DENIED; empty for the S-NSSAI -> SNSSAI_DENIED;
 // S-NSSAI present without the DNN -> DNN_DENIED. A transport error or any other status is NOT
-// swallowed (unlike the non-roaming fetchSubscribedQoS): it is logged, counted and answered 500
+// swallowed (unlike the non-roaming authorizeDNNSubscription): it is logged, counted and answered 500
 // SYSTEM_FAILURE. With no peers.udm configured the check is skipped (operator defaults).
 // Ref: TS 29.503 §5.2.2.2, §6.1.6.2.7; docs/procedures/HomeRoutedPduSession.md §5.
 func (s *Server) fetchHRSmData(ctx context.Context, log *slog.Logger, supi, dnnNI string, slice SliceID) (*subscribedQoS, *hrSmDataError) {
@@ -618,6 +666,9 @@ func pduSessionTypeName(t uint8) string {
 // hrEstablishN4 sends the H-UPF PFCP Session Establishment and checks the Cause.
 // Ref: TS 23.502 §4.3.2.2.2 step 10-11; TS 29.244 §7.5.2, §7.5.3.
 func (s *Server) hrEstablishN4(ctx context.Context, log *slog.Logger, sess *Session) error {
+	if s.skipN4ForReleasing(sess, "HomeRoutedSessionEstablishment") {
+		return errSessionReleasing
+	}
 	s.sessionMu.Lock()
 	req, err := s.buildHSMFEstablishmentRequest(sess, s.nextPFCPSeq())
 	ueIP, peer := sess.UEIP, sess.HR.PeerTunnel
@@ -640,9 +691,12 @@ func (s *Server) hrEstablishN4(ctx context.Context, log *slog.Logger, sess *Sess
 			"spec_ref", "TS 29.244 §7.5.3")
 		// The UPF may have created the session although its answer was lost (or the request was
 		// cancelled): best-effort Session Deletion for this SEID so no orphan remains on the H-UPF.
-		if derr := s.hrDeleteN4(ctx, log, sess); derr != nil {
-			nlog.WarnContext(ctx, "best-effort H-UPF deletion after establishment failure failed", "direction", "OUT",
-				"result", "FAILURE", "error", derr, "spec_ref", "TS 29.244 §7.5.6")
+		// No deletion towards a failed UPF (session held meanwhile).
+		if !s.skipN4ForReleasing(sess, "HomeRoutedSessionDeletion") {
+			if derr := s.hrDeleteN4(ctx, log, sess); derr != nil {
+				nlog.WarnContext(ctx, "best-effort H-UPF deletion after establishment failure failed", "direction", "OUT",
+					"result", "FAILURE", "error", derr, "spec_ref", "TS 29.244 §7.5.6")
+			}
 		}
 		return fmt.Errorf("smf: hr n4 establishment: %w", err)
 	}
@@ -900,7 +954,7 @@ func sanitizeLogValue(v string) string {
 // It returns the procedure result (OK | FAILURE). Ref: TS 23.502 §4.3.4.3 steps 4-6.
 func (s *Server) hsmfReleaseSession(ctx context.Context, base, log *slog.Logger, ref string, sess *Session) string {
 	s.sessionMu.Lock()
-	n4Stale := sess.N4Stale
+	n4Stale := sess.N4Stale || sess.n4Held
 	s.sessionMu.Unlock()
 	if !s.releaseSessionLocal(ctx, ref, sess, false) {
 		log.InfoContext(ctx, "H-SMF session already released by a concurrent request", "direction", "OUT", "result", "OK",

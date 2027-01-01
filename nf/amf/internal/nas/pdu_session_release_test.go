@@ -44,7 +44,7 @@ func newReleaseSender() *releaseSender {
 	return &releaseSender{deleteCh: make(chan struct{}, 4)}
 }
 
-func (r *releaseSender) DeleteSMContext(ctx context.Context, smContextRef string) error {
+func (r *releaseSender) ReleaseSMContext(ctx context.Context, smContextRef string, _ SMContextReleaseData) error {
 	r.mu.Lock()
 	r.refs = append(r.refs, smContextRef)
 	r.ctxErrs = append(r.ctxErrs, ctx.Err())

@@ -115,6 +115,10 @@ func buildMessage(pdu *ngapType.NGAPPDU) *Message {
 			if so.Value.PDUSessionResourceModifyResponse != nil {
 				msg.Value = extractPDUSessionResourceModifyResponse(so.Value.PDUSessionResourceModifyResponse)
 			}
+		case ngapType.ProcedureCodeUEContextModification: // proc=40
+			if so.Value.UEContextModificationResponse != nil {
+				msg.Value = extractUEContextModificationResponse(so.Value.UEContextModificationResponse)
+			}
 		case ngapType.ProcedureCodeInitialContextSetup: // gNB's ICS Response (proc=14)
 			if so.Value.InitialContextSetupResponse != nil {
 				msg.Value = extractInitialContextSetupResponse(so.Value.InitialContextSetupResponse)
@@ -142,6 +146,14 @@ func buildMessage(pdu *ngapType.NGAPPDU) *Message {
 		msg.ProcedureCode = ProcedureCode(uo.ProcedureCode.Value)
 		msg.Criticality = Criticality(uo.Criticality.Value)
 		switch uo.ProcedureCode.Value {
+		case ngapType.ProcedureCodeHandoverResourceAllocation: // HANDOVER FAILURE (proc=13)
+			if uo.Value.HandoverFailure != nil {
+				msg.Value = extractHandoverFailure(uo.Value.HandoverFailure)
+			}
+		case ngapType.ProcedureCodeUEContextModification: // proc=40
+			if uo.Value.UEContextModificationFailure != nil {
+				msg.Value = extractUEContextModificationFailure(uo.Value.UEContextModificationFailure)
+			}
 		case ngapType.ProcedureCodeInitialContextSetup: // gNB rejected the ICS Request (proc=14)
 			if uo.Value.InitialContextSetupFailure != nil {
 				msg.Value = extractInitialContextSetupFailure(uo.Value.InitialContextSetupFailure)
@@ -279,7 +291,10 @@ func extractInitialUEMessage(msg *ngapType.InitialUEMessage) *InitialUEMessage {
 				out.TAI = extractTAIFromULI(ie.Value.UserLocationInformation)
 			}
 		case ngapType.ProtocolIEIDRRCEstablishmentCause: // 90
-			// Log only — no field stored
+			if ie.Value.RRCEstablishmentCause != nil {
+				cause := int64(ie.Value.RRCEstablishmentCause.Value)
+				out.RRCEstablishmentCause = &cause
+			}
 		case ngapType.ProtocolIEIDFiveGSTMSI: // 26 — present for Service Request
 			if ie.Value.FiveGSTMSI != nil {
 				tmsiBytes := []byte(ie.Value.FiveGSTMSI.FiveGTMSI.Value)
@@ -558,7 +573,7 @@ func BuildNGSetupResponseWithDiagnostics(amfName, mcc, mnc string, regionID byte
 }
 
 // BuildNGSetupFailure builds an NG SETUP FAILURE (UnsuccessfulOutcome, procedure code 21):
-// Cause (15), [Time to Wait], [Criticality Diagnostics]. Time to Wait is never sent.
+// Cause (15). Time to Wait is not sent (see BuildNGSetupFailureWithTimeToWait).
 // Ref: TS 38.413 §8.7.1.3, §9.2.6.3.
 func BuildNGSetupFailure(causePresent int, causeValue int64) []byte {
 	return BuildNGSetupFailureWithDiagnostics(causePresent, causeValue, nil)
@@ -568,6 +583,14 @@ func BuildNGSetupFailure(causePresent int, causeValue int64) []byte {
 // Diagnostics IE (19, ignore) after Cause (spec order of §9.2.6.3; Time to Wait, between
 // them, is omitted). Ref: TS 38.413 §9.2.6.3, §10.3.4.2.
 func BuildNGSetupFailureWithDiagnostics(causePresent int, causeValue int64, cd *ngapType.CriticalityDiagnostics) []byte {
+	return BuildNGSetupFailureWithTimeToWait(causePresent, causeValue, nil, cd)
+}
+
+// BuildNGSetupFailureWithTimeToWait builds an NG SETUP FAILURE with the IEs in the
+// spec order of §9.2.6.3: Cause (15, ignore), optional Time to Wait (107, ignore),
+// optional Criticality Diagnostics (19, ignore). A nil ttw / cd omits that IE.
+// Ref: TS 38.413 §8.7.1.3, §9.2.6.3, §9.3.1.56.
+func BuildNGSetupFailureWithTimeToWait(causePresent int, causeValue int64, ttw *ngapType.TimeToWait, cd *ngapType.CriticalityDiagnostics) []byte {
 	cause := buildCause(causePresent, causeValue)
 	fail := &ngapType.NGSetupFailure{}
 	fail.ProtocolIEs.List = append(fail.ProtocolIEs.List, ngapType.NGSetupFailureIEs{
@@ -578,6 +601,16 @@ func BuildNGSetupFailureWithDiagnostics(causePresent int, causeValue int64, cd *
 			Cause:   &cause,
 		},
 	})
+	if ttw != nil {
+		fail.ProtocolIEs.List = append(fail.ProtocolIEs.List, ngapType.NGSetupFailureIEs{
+			Id:          ngapType.ProtocolIEID{Value: ngapType.ProtocolIEIDTimeToWait},
+			Criticality: ngapType.Criticality{Value: ngapType.CriticalityPresentIgnore},
+			Value: ngapType.NGSetupFailureIEsValue{
+				Present:    ngapType.NGSetupFailureIEsPresentTimeToWait,
+				TimeToWait: ttw,
+			},
+		})
+	}
 	if cd != nil {
 		fail.ProtocolIEs.List = append(fail.ProtocolIEs.List, ngapType.NGSetupFailureIEs{
 			Id:          ngapType.ProtocolIEID{Value: ngapType.ProtocolIEIDCriticalityDiagnostics},
@@ -2039,10 +2072,41 @@ type HandoverRequestAckMsg struct {
 	AdmittedSessions                   []PDUSessionHOAdmittedItem
 	FailedSessions                     []PDUSessionHOFailedItem
 	TargetToSourceTransparentContainer []byte
+	// NoRANUENGAPId is true when the RAN UE NGAP ID IE (criticality ignore) was absent.
+	NoRANUENGAPId bool
+}
+
+// HandoverFailureMsg holds decoded fields from an NGAP HANDOVER FAILURE (TS 38.413 §9.2.3.6).
+type HandoverFailureMsg struct {
+	AMFUENGAPId int64
+	// HasCause is false when the Cause IE is absent or a choice-Extensions alternative.
+	HasCause     bool
+	CausePresent int
+	CauseValue   int64
+	HasCD        bool
+	// FailureContainer is the opaque Target to Source Failure Transparent Container (262).
+	FailureContainer []byte
+}
+
+func extractHandoverFailure(m *ngapType.HandoverFailure) *HandoverFailureMsg {
+	out := &HandoverFailureMsg{}
+	for _, ie := range m.ProtocolIEs.List {
+		switch {
+		case ie.Value.AMFUENGAPID != nil:
+			out.AMFUENGAPId = ie.Value.AMFUENGAPID.Value
+		case ie.Value.Cause != nil:
+			out.CausePresent, out.CauseValue, out.HasCause = causeFromNGAP(*ie.Value.Cause)
+		case ie.Value.CriticalityDiagnostics != nil:
+			out.HasCD = true
+		case ie.Value.TargettoSourceFailureTransparentContainer != nil:
+			out.FailureContainer = []byte(ie.Value.TargettoSourceFailureTransparentContainer.Value)
+		}
+	}
+	return out
 }
 
 func extractHandoverRequestAcknowledge(ack *ngapType.HandoverRequestAcknowledge) *HandoverRequestAckMsg {
-	out := &HandoverRequestAckMsg{}
+	out := &HandoverRequestAckMsg{NoRANUENGAPId: true}
 	for _, ie := range ack.ProtocolIEs.List {
 		switch ie.Value.Present {
 		case ngapType.HandoverRequestAcknowledgeIEsPresentAMFUENGAPID:
@@ -2052,6 +2116,7 @@ func extractHandoverRequestAcknowledge(ack *ngapType.HandoverRequestAcknowledge)
 		case ngapType.HandoverRequestAcknowledgeIEsPresentRANUENGAPID:
 			if ie.Value.RANUENGAPID != nil {
 				out.RANUENGAPId = ie.Value.RANUENGAPID.Value
+				out.NoRANUENGAPId = false
 			}
 		case ngapType.HandoverRequestAcknowledgeIEsPresentPDUSessionResourceAdmittedList:
 			if ie.Value.PDUSessionResourceAdmittedList != nil {
@@ -2340,6 +2405,14 @@ func BuildHandoverPreparationFailure(amfUEID, ranUEID int64, causePresent int, c
 // HandoverPreparationFailureIEs). cd == nil yields bytes identical to
 // BuildHandoverPreparationFailure. Ref: TS 38.413 §9.2.3.3, §10.3.4.2.
 func BuildHandoverPreparationFailureWithDiagnostics(amfUEID, ranUEID int64, causePresent int, causeValue int64, cd *ngapType.CriticalityDiagnostics) []byte {
+	return buildHandoverPreparationFailure(amfUEID, ranUEID, causePresent, causeValue, cd, nil)
+}
+
+// buildHandoverPreparationFailure additionally appends the Target to Source Failure
+// Transparent Container (262, ignore) as the last IE when container is non-empty
+// (TS 38.413 §8.4.1.3).
+func buildHandoverPreparationFailure(amfUEID, ranUEID int64, causePresent int, causeValue int64,
+	cd *ngapType.CriticalityDiagnostics, container []byte) []byte {
 	cause := buildCause(causePresent, causeValue)
 	fail := &ngapType.HandoverPreparationFailure{}
 	add := func(id int64, crit aper.Enumerated, v ngapType.HandoverPreparationFailureIEsValue) {
@@ -2366,6 +2439,15 @@ func BuildHandoverPreparationFailureWithDiagnostics(amfUEID, ranUEID int64, caus
 			Present:                ngapType.HandoverPreparationFailureIEsPresentCriticalityDiagnostics,
 			CriticalityDiagnostics: cd,
 		})
+	}
+	if len(container) > 0 {
+		add(ngapType.ProtocolIEIDTargettoSourceFailureTransparentContainer, ngapType.CriticalityPresentIgnore,
+			ngapType.HandoverPreparationFailureIEsValue{
+				Present: ngapType.HandoverPreparationFailureIEsPresentTargettoSourceFailureTransparentContainer,
+				TargettoSourceFailureTransparentContainer: &ngapType.TargettoSourceFailureTransparentContainer{
+					Value: aper.OctetString(container),
+				},
+			})
 	}
 	pdu := ngapType.NGAPPDU{
 		Present: ngapType.NGAPPDUPresentUnsuccessfulOutcome,

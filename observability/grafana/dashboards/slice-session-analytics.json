@@ -293,6 +293,27 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "SMF PDU session rejects per DNN (5GSM #27 DNN authorization, SMF-015). dnn=unknown means DNN_NOT_SUPPORTED (DNN not configured on the SMF); a configured dnn means DNN_DENIED (not subscribed).",
+      "fieldConfig": {
+        "defaults": {"color": {"mode": "palette-classic"}, "custom": {"lineWidth": 2}, "unit": "reqps"},
+        "overrides": []
+      },
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 31},
+      "id": 12,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "title": "SMF PDU Session Rejects by DNN (#27)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+          "expr": "sum by (dnn)(rate(fivegc_pdu_session_total{nf=\"SMF\",result=\"REJECT\"}[2m]))",
+          "legendFormat": "{{dnn}}",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "refresh": "10s",

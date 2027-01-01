@@ -36,13 +36,15 @@ roaming working before connecting a real partner.
 make pki                                         # N32 PKI incl. the test peer (idempotent)
 make up RAN=ueransim                             # local core + gNB + UE
 docker compose --profile core --profile roaming up -d   # add the test home network
-make roaming-e2e                                 # roaming registration check (3 checks)
+make roaming-e2e                                 # roaming registration + home-routed session (40 checks)
 make sepp-e2e PROFILE=rel17                      # N32-c + N32-f NF discovery check (also PROFILE=rel19)
 ```
 
 `make roaming-e2e` verifies (1) the home NRF holds AUSF/UDM/UDR profiles with home FQDNs,
 (2) the roaming UE `imsi-001020000000001` (config `config/ueransim/ue-roaming.yaml`, UERANSIM
-patch 0110) registers on the 001/01 core, (3) `fivegc_sepp_n32f_messages_total` increased.
+patch 0110) registers on the 001/01 core, (3) `fivegc_sepp_n32f_messages_total` increased, and then
+establishes, releases and re-establishes a home-routed PDU session. It can be run back to back: it first waits for
+the core to settle (`SETTLE_WAIT`, default 120 s) and stops the roaming UEs it started.
 
 The test partner is described by `config/roaming/partners-testpeer.yaml`. `make sepp-e2e` selects
 it with `ROAMING_PARTNERS_FILE=/etc/5gc/roaming/partners-testpeer.yaml`. To use it by hand:

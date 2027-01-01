@@ -1,0 +1,83 @@
+diff --git a/src/gnb/sctp/task.cpp b/src/gnb/sctp/task.cpp
+index aa771d7..b5de75d 100644
+--- a/src/gnb/sctp/task.cpp
++++ b/src/gnb/sctp/task.cpp
+@@ -8,10 +8,13 @@
+ 
+ #include "task.hpp"
+ 
++#include <csignal>
+ #include <cstring>
+ #include <thread>
+ #include <utility>
+ 
++#include <unistd.h>
++
+ // #define MOCKED_PACKETS
+ 
+ #ifdef MOCKED_PACKETS
+@@ -106,8 +109,22 @@ class SctpHandler : public sctp::ISctpHandler
+ 
+     delete args;
+ 
++    try
++    {
++        while (true)
++            client->receive(handler);
++    }
++    catch (const std::exception &)
++    {
++        // 5GC Rel-17 mod (0101): the socket is unusable (e.g. ENOTCONN once the association is gone). Not
++        // catch (...): the forced unwind of pthread_cancel must pass through.
++    }
++
++    // Report the loss (the NGAP task ignores duplicates), then wait in a cancellation point. The thread must not
++    // return: ~ScopedThread terminates the process if pthread_cancel fails on an exited thread.
++    handler->onAssociationShutdown();
+     while (true)
+-        client->receive(handler);
++        pause();
+ }
+ 
+ SctpTask::SctpTask(TaskBase *base) : m_base{base}, m_clients{}
+@@ -117,6 +134,8 @@ SctpTask::SctpTask(TaskBase *base) : m_base{base}, m_clients{}
+ 
+ void SctpTask::onStart()
+ {
++    // 5GC Rel-17 mod (0101): sending on a lost association must fail with EPIPE, not kill the process.
++    std::signal(SIGPIPE, SIG_IGN);
+ }
+ 
+ void SctpTask::onLoop()
+@@ -368,7 +387,15 @@ void SctpTask::receiveSendMessage(int clientId, uint16_t stream, UniqueBuffer &&
+         receiveClientReceive(clientId, 0, copy, data.length());
+     }
+ #else
+-    entry->client->send(stream, buffer.data(), 0, buffer.size());
++    // 5GC Rel-17 mod (0101): the association may be lost before CONNECTION_CLOSE is processed.
++    try
++    {
++        entry->client->send(stream, buffer.data(), 0, buffer.size());
++    }
++    catch (const sctp::SctpError &exc)
++    {
++        m_logger->warn("Message dropped for client id %d. %s", clientId, exc.what());
++    }
+ #endif
+ }
+ 
+diff --git a/src/lib/sctp/internal.cpp b/src/lib/sctp/internal.cpp
+index 403eb86..b1af385 100644
+--- a/src/lib/sctp/internal.cpp
++++ b/src/lib/sctp/internal.cpp
+@@ -195,8 +195,9 @@ void ReceiveMessage(int sd, uint32_t ppid, ISctpHandler *handler)
+         ThrowError("SCTP receive message failure: ", errno);
+     }
+ 
++    // 5GC Rel-17 mod (0101): the socket is blocking, so 0 means end of stream. Returning would busy loop.
+     if (r == 0)
+-        return; // no data
++        throw SctpError("SCTP association closed by peer");
+ 
+     if (!(flags & MSG_EOR))
+         ThrowError("SCTP partial message received, which is not handled");

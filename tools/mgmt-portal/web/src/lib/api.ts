@@ -22,14 +22,19 @@ export interface SNSSAI { sst: number; sd: string; dnn?: string }
 
 export interface Subscriber {
   supi: string
-  k: string
-  opc: string
+  /** The API never returns K or OPc, only whether they are stored. */
+  k_set: boolean
+  opc_set: boolean
   amf: string
   sqn: string
   slices: SNSSAI[]
   ambr_ul: number
   ambr_dl: number
+  gpsis?: string[]
 }
+
+/** Create/update body. On update an empty or absent `k`/`opc` keeps the stored value. */
+export type SubscriberInput = Omit<Subscriber, 'k_set' | 'opc_set'> & { k?: string; opc?: string }
 
 export interface Service {
   id: string
@@ -105,11 +110,11 @@ export interface PCAPFile {
 
 export const getSubscribers = () => request<Subscriber[]>('GET', '/subscribers')
 export const getSubscriber = (supi: string) => request<Subscriber>('GET', `/subscribers/${encodeURIComponent(supi)}`)
-export const createSubscriber = (sub: Omit<Subscriber, 'sqn' | 'amf'> & { sqn?: string; amf?: string }) =>
+export const createSubscriber = (sub: SubscriberInput) =>
   request<{ supi: string }>('POST', '/subscribers', sub)
 export interface UpdateSubscriberResult { supi: string; deregistered: boolean }
 
-export const updateSubscriber = (supi: string, sub: Partial<Subscriber>) =>
+export const updateSubscriber = (supi: string, sub: SubscriberInput) =>
   request<UpdateSubscriberResult>('PUT', `/subscribers/${encodeURIComponent(supi)}`, sub)
 export const deleteSubscriber = (supi: string) =>
   request<void>('DELETE', `/subscribers/${encodeURIComponent(supi)}`)
@@ -608,6 +613,7 @@ export interface TrafficDescriptor {
   ipv4_addrs?: string[]
   protocol_ids?: number[]
   port_ranges?: PortRange[]
+  conn_capabilities?: number[]
 }
 
 export interface RouteSelectionDescriptor {

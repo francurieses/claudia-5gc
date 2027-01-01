@@ -79,15 +79,13 @@ func (h *RegistrationHandler) buildServiceAreaList(ue *amfctx.UEContext) *nas.Se
 }
 
 // registrationAreaTACs returns the TACs of the registration area sent in the
-// TAI list IE: configured served TACs plus the UE's current TAC (buildTAIList).
+// TAI list IE: exactly the configured served TACs (config order). With none
+// configured it falls back to the UE's current TAC. Ref: TS 23.501 §5.3.2.3.
 func (h *RegistrationHandler) registrationAreaTACs(current uint32) []uint32 {
-	tacs := append([]uint32(nil), h.servedTACs...)
-	for _, t := range tacs {
-		if t == current {
-			return tacs
-		}
+	if len(h.servedTACs) == 0 {
+		return []uint32{current}
 	}
-	return append(tacs, current)
+	return append([]uint32(nil), h.servedTACs...)
 }
 
 // parseTACs converts PCF TAC hex strings (6 hex digits, TS 29.571 Tac) to

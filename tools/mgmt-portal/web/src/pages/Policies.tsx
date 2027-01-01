@@ -75,12 +75,13 @@ const RULES_ERROR = 'Invalid JSON — fix it to save these rules.'
 // ---- Spec reference -------------------------------------------------------
 
 const TRAFFIC_DESCRIPTOR_ROWS: Array<[string, string, string]> = [
-  ['match_all',      '0x01', 'Matches all UE traffic (no value bytes)'],
-  ['dnns[]',         '0x08', 'Data Network Name list'],
-  ['fqdns[]',        '0x21', 'FQDN match (application layer)'],
-  ['ipv4_addrs[]',   '0x23', 'Remote IPv4 address / prefix'],
-  ['protocol_ids[]', '0x25', 'IP protocol (6=TCP, 17=UDP, …)'],
-  ['port_ranges[]',  '0x26', 'Destination port range {low, high}'],
+  ['match_all',           '0x01', 'Matches all UE traffic (no value bytes)'],
+  ['dnns[]',              '0x88', 'Data Network Name list'],
+  ['fqdns[]',             '0x91', 'FQDN match (application layer)'],
+  ['ipv4_addrs[]',        '0x10', 'Remote IPv4 address / prefix'],
+  ['protocol_ids[]',      '0x30', 'IP protocol (6=TCP, 17=UDP, …)'],
+  ['port_ranges[]',       '0x51', 'Destination port range {low, high}'],
+  ['conn_capabilities[]', '0x90', 'Connection capability identifiers'],
 ]
 
 const ROUTE_SEL_ROWS: Array<[string, string, string]> = [
@@ -88,8 +89,8 @@ const ROUTE_SEL_ROWS: Array<[string, string, string]> = [
   ['ssc_mode',         '0x01',  'Session continuity: 1=SSC-1, 2=SSC-2, 3=SSC-3'],
   ['snssai.sst',       '0x02',  'Slice/Service Type (uint8)'],
   ['snssai.sd',        '0x02',  'Slice Differentiator (24-bit hex string)'],
-  ['dnn',              '0x03',  'Data Network Name (APN)'],
-  ['pdu_session_type', '0x04',  '1=IPv4, 2=IPv6, 3=IPv4v6'],
+  ['dnn',              '0x04',  'Data Network Name (APN)'],
+  ['pdu_session_type', '0x08',  '1=IPv4, 2=IPv6, 3=IPv4v6'],
 ]
 
 /** 3GPP reference panel (URSP encoding + delivery path) — a `Disclosure`. */

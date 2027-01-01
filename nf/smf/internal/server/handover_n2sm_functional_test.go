@@ -1069,6 +1069,7 @@ func InitializeHandoverN2SMScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the SMF logs a WARN that the previous HOState was not "([^"]+)"$`, w.logPrevStateNotPrepared)
 
 	registerUserPlaneSteps(ctx, w)
+	registerHandoverCancelSteps(ctx, w)
 }
 
 // TestHandoverN2SMFeatures runs handover_n2sm_responses.feature against the real

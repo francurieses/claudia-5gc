@@ -12,7 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 
 	nefsbi "github.com/francurieses/claudia-5gc/nf/nef/internal/sbi"
 	"github.com/francurieses/claudia-5gc/shared/capability"
@@ -28,7 +31,7 @@ const maxBSFBodyBytes = 1 << 20
 // Ref: TS 29.521 §5.2.2.4.4 (discovery miss)
 var ErrPcfBindingNotFound = errors.New("nef: bsf: no PCF binding for the UE IP")
 
-// PcfBinding holds the fields of a TS 29.521 §6.2.6 PcfBinding that the NEF
+// PcfBinding holds the fields of a TS 29.521 §5.6.2.2 PcfBinding that the NEF
 // consumes from the BSF Discovery response. Only the routing + scoping subset
 // is used; the full BSF store record has additional fields.
 //
@@ -37,10 +40,11 @@ type PcfBinding struct {
 	// BindingID is the BSF-assigned identifier (for logging only in NEF).
 	// oapi-ext: PcfBinding has no id attribute (the bindingId is the last segment of the Location URI returned by Register, TS 29.521 §4.2.2.2); this project's BSF echoes it in the discovery answer, the NEF only logs it and tolerates its absence.
 	BindingID string `json:"bindingId,omitempty"`
-	// PcfFqdn is the primary PCF SBI FQDN. Preferred over pcfIpEndPoints.
-	// Ref: TS 29.521 §6.2.6
+	// PcfFqdn is the PCF SBI FQDN (no port). Preferred as host of the PCF apiRoot.
+	// Ref: TS 29.521 §5.6.2.2
 	PcfFqdn string `json:"pcfFqdn,omitempty"`
-	// PcfIpEndPoints are fallback PCF endpoints when PcfFqdn is absent.
+	// PcfIpEndPoints supply the port when PcfFqdn is present, and the address
+	// and port when it is absent. Ref: TS 29.521 §4.2.2.2, §5.6.2.2
 	PcfIpEndPoints []PcfIpEndPoint `json:"pcfIpEndPoints,omitempty"`
 	// PcfId is the NF instance ID of the serving PCF for NRF correlation / logging.
 	PcfId string `json:"pcfId,omitempty"`
@@ -55,11 +59,12 @@ type PcfBinding struct {
 }
 
 // PcfIpEndPoint is an IP endpoint entry in a PcfBinding.
-// Ref: TS 29.510 §6.1.6.2.27
+// Ref: TS 29.510 §6.1.6.2.5
 //
 // oapi: TS29510_Nnrf_NFManagement.yaml#/components/schemas/IpEndPoint
 type PcfIpEndPoint struct {
 	Ipv4Address string `json:"ipv4Address,omitempty"`
+	Ipv6Address string `json:"ipv6Address,omitempty"`
 	Port        int    `json:"port,omitempty"`
 	Transport   string `json:"transport,omitempty"`
 }
@@ -211,21 +216,51 @@ func (c *HTTPBSFClient) Discover(ctx context.Context, ipv4Addr string) (*PcfBind
 	}
 }
 
-// pcfBaseURI builds the PCF SBI base URI from a PcfBinding.
-// Prefers pcfFqdn; falls back to the first pcfIpEndPoint.
-// Returns "" when neither is available (caller must handle).
+// maxTCPPort is the highest valid port of an IpEndPoint (TS 29.510 §6.1.6.2.5).
+const maxTCPPort = 65535
+
+// pcfBaseURI builds the PCF apiRoot (TS 29.500 §6.1) from a PcfBinding, applying
+// the IpEndPoint NOTEs 2-6 of TS 29.510 Table 6.1.6.2.5-1 by analogy:
+//   - with pcfFqdn: the FQDN is the host; the port is that of the first
+//     pcfIpEndPoints entry with a valid port, else the scheme default;
+//   - without pcfFqdn: address and port of the first entry that has an address.
 //
-// Ref: TS 29.521 §6.2.6 — at least one of pcfFqdn / pcfIpEndPoints is present.
+// Returns "" when the binding has no usable endpoint (caller must handle).
+// The NEF only reads the answer, so the rules apply in every release profile.
+//
+// Ref: TS 29.521 §4.2.2.2, §5.6.2.2
 func pcfBaseURI(b *PcfBinding) string {
 	if b.PcfFqdn != "" {
+		for _, ep := range b.PcfIpEndPoints {
+			if validPort(ep.Port) {
+				return apiRoot(b.PcfFqdn, ep.Port)
+			}
+		}
 		return "https://" + b.PcfFqdn
 	}
-	if len(b.PcfIpEndPoints) > 0 {
-		ep := b.PcfIpEndPoints[0]
-		if ep.Port > 0 {
-			return fmt.Sprintf("https://%s:%d", ep.Ipv4Address, ep.Port)
+	for _, ep := range b.PcfIpEndPoints {
+		host := ep.Ipv4Address
+		if host == "" {
+			host = ep.Ipv6Address
 		}
-		return "https://" + ep.Ipv4Address
+		if host != "" {
+			return apiRoot(host, ep.Port)
+		}
 	}
 	return ""
+}
+
+// validPort reports whether p is a usable TCP port.
+func validPort(p int) bool { return p > 0 && p <= maxTCPPort }
+
+// apiRoot formats "https://host[:port]", bracketing IPv6 literals. An invalid
+// or absent port is omitted.
+func apiRoot(host string, port int) string {
+	if validPort(port) {
+		return "https://" + net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "https://" + host
 }

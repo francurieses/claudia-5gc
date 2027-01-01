@@ -1,0 +1,78 @@
+diff --git a/src/ue/nas/mm/register.cpp b/src/ue/nas/mm/register.cpp
+index 021725a..96a4f04 100644
+--- a/src/ue/nas/mm/register.cpp
++++ b/src/ue/nas/mm/register.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <lib/nas/utils.hpp>
++#include <ue/nas/sm/sm.hpp>
+ #include <ue/nas/task.hpp>
+ 
+ namespace nr::ue
+@@ -830,6 +831,15 @@ void NasMm::receiveMobilityRegistrationReject(const nas::RegistrationReject &msg
+         m_usim->invalidate();
+     }
+ 
++    // 5GC mod (0120): on #9/#10 the UE enters 5GMM-DEREGISTERED and performs a new initial registration
++    // (TS 24.501 §5.5.1.3.5, with the note on re-establishing the PDU sessions); there is no 5GMM context in that
++    // state (§5.1.3.2.1.2.2). So drop the non-emergency sessions locally, to have them established again.
++    if (cause == nas::EMmCause::UE_IDENTITY_CANNOT_BE_DERIVED_FROM_NETWORK ||
++        cause == nas::EMmCause::IMPLICITY_DEREGISTERED)
++    {
++        m_sm->localReleaseNonEmergencySessions();
++    }
++
+     if (cause == nas::EMmCause::ILLEGAL_UE || cause == nas::EMmCause::ILLEGAL_ME ||
+         cause == nas::EMmCause::FIVEG_SERVICES_NOT_ALLOWED ||
+         cause == nas::EMmCause::UE_IDENTITY_CANNOT_BE_DERIVED_FROM_NETWORK)
+diff --git a/src/ue/nas/mm/service.cpp b/src/ue/nas/mm/service.cpp
+index ded834d..8591c54 100644
+--- a/src/ue/nas/mm/service.cpp
++++ b/src/ue/nas/mm/service.cpp
+@@ -385,6 +385,15 @@ void NasMm::receiveServiceReject(const nas::ServiceReject &msg)
+         m_usim->invalidate();
+     }
+ 
++    // 5GC mod (0120): on #9/#10 the UE enters 5GMM-DEREGISTERED and performs a new initial registration
++    // (TS 24.501 §5.6.1.5, with the note on re-establishing the PDU sessions); there is no 5GMM context in that
++    // state (§5.1.3.2.1.2.2). So drop the non-emergency sessions locally, to have them established again.
++    if (cause == nas::EMmCause::UE_IDENTITY_CANNOT_BE_DERIVED_FROM_NETWORK ||
++        cause == nas::EMmCause::IMPLICITY_DEREGISTERED)
++    {
++        m_sm->localReleaseNonEmergencySessions();
++    }
++
+     if (cause == nas::EMmCause::ILLEGAL_UE || cause == nas::EMmCause::ILLEGAL_ME ||
+         cause == nas::EMmCause::FIVEG_SERVICES_NOT_ALLOWED ||
+         cause == nas::EMmCause::UE_IDENTITY_CANNOT_BE_DERIVED_FROM_NETWORK)
+diff --git a/src/ue/nas/sm/resource.cpp b/src/ue/nas/sm/resource.cpp
+index b185fb2..90997b1 100644
+--- a/src/ue/nas/sm/resource.cpp
++++ b/src/ue/nas/sm/resource.cpp
+@@ -52,6 +52,13 @@ void NasSm::localReleaseAllSessions()
+             localReleaseSession(session->psi);
+ }
+ 
++void NasSm::localReleaseNonEmergencySessions()
++{
++    for (auto &session : m_pduSessions)
++        if (IsEstablished(session->psState) && !session->isEmergency)
++            localReleaseSession(session->psi);
++}
++
+ bool NasSm::anyEmergencySession()
+ {
+     // ACTIVE_PENDING etc. are also included
+diff --git a/src/ue/nas/sm/sm.hpp b/src/ue/nas/sm/sm.hpp
+index d88eae8..90bb11f 100644
+--- a/src/ue/nas/sm/sm.hpp
++++ b/src/ue/nas/sm/sm.hpp
+@@ -45,6 +45,7 @@ class NasSm
+   private: /* Resource */
+     void localReleaseSession(int psi);
+     void localReleaseAllSessions();
++    void localReleaseNonEmergencySessions();
+     bool anyEmergencySession();
+     void handleUplinkStatusChange(int psi, bool isPending);
+     bool anyUplinkDataPending();

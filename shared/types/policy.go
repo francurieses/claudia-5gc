@@ -55,12 +55,12 @@ type PolicySubscription struct {
 	Rules      []URSPRule `json:"rules"`
 }
 
-// ---- SM Policy Data (TS 29.519 §5.6.2 — UDR policy-data/{supi}/sm-data) --
+// ---- SM Policy Data (TS 29.519 §5.2.5, §5.4.2 — UDR policy-data/ues/{ueId}/sm-data) --
 
 // SmPolicyData is the SM Policy Data resource stored in the UDR under
-// /nudr-dr/v2/policy-data/{supi}/sm-data. The PCF retrieves it over N36 to
+// /nudr-dr/v2/policy-data/ues/{ueId}/sm-data. The PCF retrieves it over N36 to
 // source per-subscriber/per-DNN authorized QoS at SmPolicyControl_Create.
-// Ref: TS 29.519 §5.6.2.4 (SmPolicyData).
+// Ref: TS 29.519 §5.4.2.5 (SmPolicyData).
 type SmPolicyData struct {
 	SUPI string `json:"supi,omitempty"`
 	// SmPolicySnssaiData is keyed by S-NSSAI string: "sst" or "sst-sd"
@@ -69,7 +69,7 @@ type SmPolicyData struct {
 }
 
 // SmPolicySnssaiData groups the per-DNN policy data for one S-NSSAI.
-// Ref: TS 29.519 §5.6.2.5 (SmPolicySnssaiData).
+// Ref: TS 29.519 §5.4.2.14 (SmPolicySnssaiData).
 type SmPolicySnssaiData struct {
 	SNSSAI SNSSAI `json:"snssai"`
 	// SmPolicyDnnData is keyed by DNN.
@@ -77,7 +77,7 @@ type SmPolicySnssaiData struct {
 }
 
 // SmPolicyDnnData holds the authorized SM policy QoS for one DNN. This is a
-// pragmatic subset of TS 29.519 §5.6.2.6 (SmPolicyDnnData) carrying the fields
+// pragmatic subset of TS 29.519 §5.4.2.15 (SmPolicyDnnData) carrying the fields
 // the PCF applies as the authorized default 5QI / ARP / Session-AMBR.
 type SmPolicyDnnData struct {
 	DNN          string `json:"dnn,omitempty"`

@@ -25,7 +25,9 @@ import (
 //	                   answers 307/308 (SBI-FEAT-001 for the consumers).
 //	5 ExtendedSamePcf  requires SamePcf, which is absent.
 //	6 AddSnssaiDnnPair no BsfSubscription resource (events) is served.
-//	7 Recovery         (Rel-19) no recovery time handling for UE bindings.
+//	7 Recovery         (Rel-19) covers PCF-for-a-UE bindings only, which are
+//	                   not served (PDU session binding replacement on
+//	                   recoveryTime does not depend on it).
 //	8 ExpTime          (Rel-19) no BSF subscriptions, so no expiry times.
 //
 // The attribute carrying the value is "suppFeat" (PcfBinding), and the

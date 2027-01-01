@@ -2,8 +2,8 @@ package server
 
 // SMF restart recovery (SMF-012, docs/procedures/SmfRestartRecovery.md):
 // orphaned PDU sessions of the previous run are released towards the AMF/UE
-// with 5GSM cause #39, and CreateSMContext is gated on the first PFCP
-// Association Setup of this run.
+// with 5GSM cause #39, and CreateSMContext is gated on a current PFCP
+// association.
 
 import (
 	"context"
@@ -29,7 +29,7 @@ const (
 	// specSmfRestart is the restoration clause: SMF restart, PDU sessions released.
 	specSmfRestart = "TS 23.527 §4.4.2"
 	// specAssocGate cites the PFCP Association Setup that must precede N4 sessions.
-	specAssocGate = "TS 29.244 §6.2.6.2.2"
+	specAssocGate = "TS 29.244 §6.2.6.2.1"
 	// causeAlreadyReleased is the log cause of an AMF 404 (nothing left to
 	// release; the AMF may also not know the UE at all, which is equivalent).
 	causeAlreadyReleased = "ALREADY_RELEASED"
@@ -51,10 +51,10 @@ const (
 	// defaultOrphanReleaseBackoffMax caps the exponential back-off.
 	defaultOrphanReleaseBackoffMax = 8 * time.Second
 
-	// defaultAssocGateTimeout is how long CreateSMContext waits for the first
-	// PFCP Association Setup of this run. Implementation choice: long enough for
+	// defaultAssocGateTimeout is how long CreateSMContext waits for a PFCP
+	// association. Implementation choice: long enough for
 	// one Association Setup round trip at start-up, short enough for the AMF's
-	// SBI timeout (TS 29.244 §6.2.6.2.2: no N4 session before association).
+	// SBI timeout (TS 29.244 §6.2.6.2.1: no N4 session before association).
 	defaultAssocGateTimeout = 3 * time.Second
 )
 
@@ -221,22 +221,12 @@ func (s *Server) releaseOrphan(ctx context.Context, log *slog.Logger, o restartO
 	return orphanFailed
 }
 
-// passAssociationGate implements G5: before the first successful PFCP
-// Association Setup of this run no PFCP Session Establishment may be sent
-// (the UPF would purge it with the previous run's sessions, TS 29.244
-// §6.2.6.2.2), so CreateSMContext waits up to assocGateTimeout. On timeout it
-// answers an SmContextCreateError carrying a PDU SESSION ESTABLISHMENT REJECT
-// with 5GSM cause #26 and returns false. The gate is inactive until the PFCP
-// supervisor runs (unit tests without a supervisor) and after the first
-// association (later re-association windows keep only the WARN).
-func (s *Server) passAssociationGate(ctx context.Context, log *slog.Logger, w http.ResponseWriter, req map[string]interface{}, corrID string) bool {
-	if !s.assocGateActive.Load() {
+// waitAssociation reports whether there is a current PFCP association, waiting
+// up to assocGateTimeout (woken by the Association Setup) after nudging an
+// immediate attempt. Always true while the gate is inactive (no supervisor).
+func (s *Server) waitAssociation(ctx context.Context) bool {
+	if !s.assocGateActive.Load() || s.assocWait() == nil {
 		return true
-	}
-	select {
-	case <-s.firstAssoc:
-		return true
-	default:
 	}
 	select { // nudge an immediate Association Setup attempt
 	case s.assocKick <- struct{}{}:
@@ -244,11 +234,31 @@ func (s *Server) passAssociationGate(ctx context.Context, log *slog.Logger, w ht
 	}
 	timer := time.NewTimer(s.assocGateTimeout)
 	defer timer.Stop()
-	select {
-	case <-s.firstAssoc:
+	for {
+		ready := s.assocWait()
+		if ready == nil {
+			return true
+		}
+		select {
+		case <-ready: // re-check: the association may be lost again already
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// passAssociationGate implements G5 / L4: a PFCP Session Establishment needs a
+// current PFCP association (TS 29.244 §6.2.6.1; before the first one of the run
+// the UPF would purge it, §6.2.6.2.2), so CreateSMContext waits up to
+// assocGateTimeout for the state ASSOCIATED, woken by the Association Setup. On
+// timeout it answers an SmContextCreateError carrying a PDU SESSION
+// ESTABLISHMENT REJECT with 5GSM cause #26 and returns false. The gate is
+// inactive until the PFCP supervisor runs (unit tests without a supervisor).
+func (s *Server) passAssociationGate(ctx context.Context, log *slog.Logger, w http.ResponseWriter, req map[string]interface{}, corrID string) bool {
+	if s.waitAssociation(ctx) {
 		return true
-	case <-timer.C:
-	case <-ctx.Done():
 	}
 	psi, _ := req["pduSessionId"].(float64)
 	var pti uint8
@@ -256,22 +266,21 @@ func (s *Server) passAssociationGate(ctx context.Context, log *slog.Logger, w ht
 		pti = b[2]
 	}
 	supi, _ := req["supi"].(string)
-	log.Warn("CreateSMContext rejected: no PFCP association with the UPF yet",
+	log.Warn("CreateSMContext rejected: no PFCP association with the UPF",
 		"interface", "Nsmf", "direction", "IN", "spec_ref", specAssocGate, "correlation_id", corrID,
 		"supi", supi, "pdu_session_id", uint8(psi), "result", "REJECT",
 		"cause", nas.Cause5GSMInsufficientResources, "gate_timeout_ms", s.assocGateTimeout.Milliseconds())
-	metrics.ProcedureTotal.WithLabelValues("SMF", procSmfRestartRecovery, "REJECT").Inc()
+	metrics.ProcedureTotal.WithLabelValues("SMF", procAssocGate, "REJECT").Inc()
 	n1 := nas.WrapPDUSessionEstablishmentRejectBody(uint8(psi), pti, nas.Cause5GSMInsufficientResources, nil)
-	// SmContextCreateError (TS 29.502 §6.1.6.2.4): ProblemDetails + n1SmMsg.
-	// Status 500 SYSTEM_FAILURE: the failure is internal and transient (N4 not
-	// up), not a request error (4xx) nor a slice-capacity condition (the 403
-	// INSUFFICIENT_RESOURCES_SLICE causes of TS 29.502 §6.1.7.3 are slice
-	// scoped). [VERIFY: TS 29.502 Table 6.1.3.2.4.2-2 status/cause choice]
+	// SmContextCreateError (TS 29.502 §6.1.6.2.35): ProblemDetails + n1SmMsg.
+	// Status 500 SYSTEM_FAILURE, allowed by TS 29.502 Table 6.1.3.2.3.1-3: the
+	// failure is internal and transient (N4 not up), not a request error (4xx)
+	// nor a slice-capacity condition. 5GSM #26: TS 24.501 §6.4.1.4.1.
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusInternalServerError)
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
 		"error": map[string]interface{}{"status": http.StatusInternalServerError, "cause": "SYSTEM_FAILURE",
-			"detail": "PFCP association with the UPF not established yet"},
+			"detail": "no PFCP association with the UPF"},
 		"n1SmMsg": base64.StdEncoding.EncodeToString(n1),
 	}); err != nil {
 		log.Debug("CreateSMContext rejection: response write failed", "interface", "Nsmf", "direction", "OUT",

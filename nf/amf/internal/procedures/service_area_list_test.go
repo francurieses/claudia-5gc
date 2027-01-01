@@ -29,8 +29,8 @@ func TestBuildServiceAreaList(t *testing.T) {
 		{"allowed", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{"000001", "00000A"}}, false, false, []uint32{1, 10}},
 		{"non-allowed", &amfctx.ServiceAreaRestriction{RestrictionType: "NOT_ALLOWED_AREAS", NotAllowedTACs: []string{"000005"}}, false, true, []uint32{5}},
 		{"allowed absent list", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS"}, true, false, nil},
-		{"allowed nowhere -> registration area non-allowed", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{}}, false, true, []uint32{1, 2, 7}},
-		{"allowed all malformed -> restrictive", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{"zzzzzz", "1000000"}}, false, true, []uint32{1, 2, 7}},
+		{"allowed nowhere -> registration area non-allowed", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{}}, false, true, []uint32{1, 2}},
+		{"allowed all malformed -> restrictive", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{"zzzzzz", "1000000"}}, false, true, []uint32{1, 2}},
 		{"allowed some malformed -> valid entries only", &amfctx.ServiceAreaRestriction{RestrictionType: "ALLOWED_AREAS", AllowedTACs: []string{"nothex", "000003"}}, false, false, []uint32{3}},
 		{"truncated to 16", &amfctx.ServiceAreaRestriction{RestrictionType: "NOT_ALLOWED_AREAS", NotAllowedTACs: many}, false, true, nil},
 	} {

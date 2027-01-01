@@ -217,7 +217,7 @@ func TestAssocGate_ProceedsOnceAssociated(t *testing.T) {
 	e := newNodeEnv(t, rtsT1, http.StatusAccepted)
 	e.s.assocGateActive.Store(true)
 	WithAssocGateTimeout(5 * time.Second)(e.s)
-	go func() { time.Sleep(50 * time.Millisecond); e.s.firstAssocOnce.Do(func() { close(e.s.firstAssoc) }) }()
+	go func() { time.Sleep(50 * time.Millisecond); e.s.setAssocState(assocAssociated) }()
 	rec := gateRequest(t, e)
 	if rec.Body.Len() != 0 {
 		t.Errorf("gate wrote a reject: %s", rec.Body.String())

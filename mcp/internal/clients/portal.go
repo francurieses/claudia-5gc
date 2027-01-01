@@ -48,15 +48,6 @@ func (p *Portal) Get(ctx context.Context, path string, query url.Values) (json.R
 	return Redact(body)
 }
 
-// GetUnredacted performs GET /api/v1/<path> and returns the status and the raw body
-// WITHOUT scrubbing secrets. It exists for one purpose: a whole-record portal PUT
-// requires k and opc, so a tool that edits other fields must carry them through.
-// The caller must never return, log or put the body in an error; it must pass it
-// through Redact before showing anything. Non-2xx codes are returned, not errors.
-func (p *Portal) GetUnredacted(ctx context.Context, path string) ([]byte, int, error) {
-	return p.do(ctx, http.MethodGet, p.baseURL+"/api/v1"+path, nil)
-}
-
 // PortalStatusError is a non-2xx portal reply. Its text is the same as before the
 // type existed; callers use errors.As to read the status.
 type PortalStatusError struct {

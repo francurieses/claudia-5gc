@@ -281,9 +281,9 @@ func TestSmPolicyCreateBSFUnreachable(t *testing.T) {
 }
 
 // TestSmPolicyCreateBSFExistingBinding verifies that a 403 EXISTING_BINDING_INFO_FOUND
-// response from the BSF is treated as idempotent: handleCreateSmPolicy returns 201.
+// response from the BSF does not fail the SM policy create (fail-open).
 //
-// Ref: TS 29.521 §5.2.2.2.4
+// Ref: TS 29.521 §4.2.2.2
 func TestSmPolicyCreateBSFExistingBinding(t *testing.T) {
 	s, _ := newTestPCFWithBSF(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

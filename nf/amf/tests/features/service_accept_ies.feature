@@ -106,10 +106,18 @@ Feature: Service Accept IEs and local release of PDU sessions the UE reports ina
 
     Examples:
       | smf_cause                               | status | cause |
-      | UE_IN_NON_LADN_SERVICE_AREA             | 403    | 43    |
+      | OUT_OF_LADN_SERVICE_AREA                | 403    | 43    |
       | PRIORITIZED_SERVICES_ONLY               | 403    | 28    |
-      | S-NSSAI_UNAVAILABLE_DUE_TO_NSAC         | 403    | 69    |
+      | S_NSSAI_UNAVAILABLE_DUE_TO_NSAC         | 403    | 69    |
       | SOME_UNLISTED_CAUSE                     | 500    | 92    |
+
+  # TS 29.502 §6.1.6.2: SmContextUpdateError nests ProblemDetails under "error".
+  Scenario: SMF 403 SmContextUpdateError OUT_OF_LADN_SERVICE_AREA yields reactivation result error cause #43
+    Given the SMF will return an N2SM PDUSessionResourceSetupRequestTransfer for PDU session 1 on activation
+    And the SMF will fail the activation of PDU session 2 with status 403 and SmContextUpdateError cause "OUT_OF_LADN_SERVICE_AREA"
+    When the UE sends a Service Request with service type "data", Uplink Data Status "1,2" and PDU session status "1,2"
+    Then the AMF sends a Service Accept
+    And the Service Accept carries a PDU session reactivation result error cause IE with entries "2:43"
 
   # Failure without any ProblemDetails body -> #92
   Scenario: SMF 500 without a body yields reactivation result error cause #92

@@ -69,7 +69,7 @@ func (s *restartSender) ActivateSMContext(_ context.Context, ref string) ([]byte
 	return []byte{0xAA}, nil
 }
 
-func (s *restartSender) DeleteSMContext(_ context.Context, ref string) error {
+func (s *restartSender) ReleaseSMContext(_ context.Context, ref string, _ SMContextReleaseData) error {
 	s.mu.Lock()
 	s.dels = append(s.dels, ref)
 	s.mu.Unlock()

@@ -1,0 +1,5 @@
+status: Forbidden
+Content-Type: application/problem+json
+Location: 
+
+{"cause":"EXISTING_BINDING_INFO_FOUND","detail":"a binding already exists for the given address key (TS 29.521 §5.2.2.2.4)","status":403}

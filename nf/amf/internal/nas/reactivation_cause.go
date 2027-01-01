@@ -21,12 +21,12 @@ const (
 	causeInsufficientResourcesSlice = uint8(69)
 )
 
-// SMF application causes (TS 29.502 Table 5.2.7.3-1) that map to a dedicated
+// SMF application causes (TS 29.502 Table 6.1.7.3-1) that map to a dedicated
 // 5GMM cause in the reactivation result error cause IE.
 const (
-	smfCauseUENonLADNServiceArea = "UE_IN_NON_LADN_SERVICE_AREA"
-	smfCausePrioritizedServices  = "PRIORITIZED_SERVICES_ONLY"
-	smfCauseNSACUnavailable      = "S-NSSAI_UNAVAILABLE_DUE_TO_NSAC"
+	smfCauseOutOfLADNServiceArea  = "OUT_OF_LADN_SERVICE_AREA"
+	smfCausePrioritizedServices   = "PRIORITIZED_SERVICES_ONLY"
+	smfCauseSNSSAIUnavailableNSAC = "S_NSSAI_UNAVAILABLE_DUE_TO_NSAC"
 )
 
 // smfCauseError is implemented by SMF client errors that carry the
@@ -44,11 +44,11 @@ func reactivationErrorCause(err error) uint8 {
 	var ce smfCauseError
 	if errors.As(err, &ce) {
 		switch ce.SMFApplicationCause() {
-		case smfCauseUENonLADNServiceArea:
+		case smfCauseOutOfLADNServiceArea:
 			return causeNotInLADNServiceArea
 		case smfCausePrioritizedServices:
 			return causeRestrictedServiceArea
-		case smfCauseNSACUnavailable:
+		case smfCauseSNSSAIUnavailableNSAC:
 			return causeInsufficientResourcesSlice
 		}
 	}

@@ -36,6 +36,7 @@ func (h *RegistrationHandler) ReleaseUERegistration(ctx context.Context, ue *amf
 	ue.Lock()
 	supi, amPol, uePol := ue.SUPI, ue.AMPolicyAssocID, ue.PolicyAssociationID
 	ue.AMPolicyAssocID, ue.PolicyAssociationID = "", ""
+	ue.MarkUEPolicyAssocReleased()
 	ue.Unlock()
 
 	if supi != "" {

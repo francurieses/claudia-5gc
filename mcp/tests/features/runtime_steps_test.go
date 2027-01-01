@@ -455,8 +455,10 @@ func (r *rtCtx) putSubscriberMerged(n int, path string, dlKbps int) error {
 		if got, ok := b["ambr_dl"].(float64); !ok || int(got) != dlKbps {
 			return fmt.Errorf("portal PUT ambr_dl: got %v (%T), want the number %d kbps", b["ambr_dl"], b["ambr_dl"], dlKbps)
 		}
-		if b["k"] != stored["k"] || b["opc"] != stored["opc"] {
-			return fmt.Errorf("portal PUT must carry the stored k and opc unchanged")
+		for _, f := range []string{"k", "opc", "op", "sqn"} {
+			if _, ok := b[f]; ok {
+				return fmt.Errorf("portal PUT must not hold %q: the portal keeps the stored value", f)
+			}
 		}
 		if ul, ok := b["ambr_ul"].(float64); !ok || uint64(ul) != stored["ambr_ul"] {
 			return fmt.Errorf("portal PUT ambr_ul: got %v, want the unchanged %v", b["ambr_ul"], stored["ambr_ul"])
@@ -632,7 +634,7 @@ func registerRuntimeSteps(sc *godog.ScenarioContext, c *mcpCtx, g *guardCtx, a *
 	sc.Step(`^the (AMF|portal) mock received (\d+) (PUT|DELETE) requests?$`, r.receivedMethod)
 	sc.Step(`^the (PCF|portal) mock received (\d+) requests$`, r.receivedAny)
 	sc.Step(`^the AMF mock received exactly (\d+) PUT to "([^"]+)" with t3512_secs (\d+)$`, r.putTimerValue)
-	sc.Step(`^the portal mock received exactly (\d+) PUT to "([^"]+)" with ambr_dl (\d+) kbps and the stored k and opc unchanged$`, r.putSubscriberMerged)
+	sc.Step(`^the portal mock received exactly (\d+) PUT to "([^"]+)" with ambr_dl (\d+) kbps and no k, opc or sqn in the body$`, r.putSubscriberMerged)
 
 	sc.Step(`^the effective timer "([^"]+)" equals (\d+)$`, r.effectiveTimerEquals)
 	sc.Step(`^the result field "([^"]+)" is false$`, r.fieldIsFalse)

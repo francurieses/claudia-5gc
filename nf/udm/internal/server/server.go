@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -430,16 +432,30 @@ func (s *Server) SetUECMCatalog(c *features.Catalog) {
 	s.uecmCat = c
 }
 
-func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+// loadTLSConfig builds the SBI server TLS configuration: mutual TLS (SBA is
+// always mTLS) - every client must present a certificate signed by caFile
+// (sbi.tls.ca_file). NextProtos is set here, before http2.ConfigureServer runs
+// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
+func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("cert/key not configured")
+		return nil, errors.New("udm: server: cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("udm: server: load TLS cert: %w", err)
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("udm: server: load CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("udm: server: load CA: no PEM certificate in %q", caFile)
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
 		KeyLogWriter: sbi.OpenKeyLogWriter(),
@@ -458,7 +474,33 @@ func New(addr, snName string, tlsCfg TLSConfig, udr UDRClient, logger *slog.Logg
 		sdmCat:       udmsbi.NudmSDMCatalog(),
 		uecmCat:      udmsbi.NudmUECMCatalog(),
 	}
+	if err := s.useTLSNotifyClient(tlsCfg); err != nil {
+		return nil, fmt.Errorf("udm: build notify client: %w", err)
+	}
 	return newWithServer(s, tlsCfg)
+}
+
+// useTLSNotifyClient replaces the default notification client with one built
+// from the TLS files: mTLS with cert and key, CA verification only otherwise.
+// Without any TLS file (tests, dev) the default client is kept.
+// Ref: TS 33.501 §13.1, TS 29.503 §5.2.2.5.2.
+func (s *Server) useTLSNotifyClient(tlsCfg TLSConfig) error {
+	var c *http.Client
+	var err error
+	switch {
+	case tlsCfg.CertFile != "" && tlsCfg.KeyFile != "":
+		c, err = sbi.NewMTLSClient(tlsCfg.CAFile, tlsCfg.CertFile, tlsCfg.KeyFile)
+	case tlsCfg.CAFile != "":
+		c, err = sbi.NewHTTP2Client(tlsCfg.CAFile)
+	default:
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c.Timeout = s.notifyClient.Timeout
+	s.notifyClient = c
+	return nil
 }
 
 // WithNotifyClient replaces the HTTP client used for SDM notification callbacks.
@@ -765,9 +807,10 @@ func newWithServer(s *Server, tlsCfg TLSConfig) (*Server, error) {
 
 	// Load TLS config
 	var tlsConfig *tls.Config
-	if tlsCfg.CertFile != "" && tlsCfg.KeyFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" {
 		var err error
-		tlsConfig, err = loadTLSConfig(tlsCfg.CertFile, tlsCfg.KeyFile)
+		tlsConfig, err = loadTLSConfig(tlsCfg.CertFile, tlsCfg.KeyFile, tlsCfg.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("load TLS config: %w", err)
 		}

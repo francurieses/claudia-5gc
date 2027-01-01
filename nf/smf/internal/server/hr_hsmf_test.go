@@ -38,6 +38,7 @@ type hrFakeUPF struct {
 	deletions  int
 	delCause   uint8
 	deleteSEID []uint64
+	onEst      func() // optional, runs before an Establishment is answered
 }
 
 func newHRFakeUPF(t *testing.T) *hrFakeUPF {
@@ -67,7 +68,11 @@ func newHRFakeUPF(t *testing.T) *hrFakeUPF {
 			case *pfcpmsg.SessionEstablishmentRequest:
 				f.mu.Lock()
 				f.est = append(f.est, m)
+				onEst := f.onEst
 				f.mu.Unlock()
+				if onEst != nil {
+					onEst()
+				}
 				if silent {
 					continue
 				}

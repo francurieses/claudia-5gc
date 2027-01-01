@@ -119,13 +119,8 @@ func main() {
 		}
 	}
 
-	go func() {
-		if err := sbiSrv.Start(ctx); err != nil {
-			logger.Error("SBI server error", "error", err)
-		}
-	}()
-
-	// ---- NRF registration + heartbeat ------------------------------------
+	// ---- NRF client, registration + heartbeat ----------------------------
+	register := func() {}
 	if cfg.Peers.NRF != "" {
 		nrfAddr := "https://" + cfg.Peers.NRF
 		nrfHTTPClient := httpClient
@@ -138,17 +133,30 @@ func main() {
 		}
 		if nrfHTTPClient != nil {
 			nrfClient := nrf.New(nrfAddr, nrfHTTPClient, logger)
-			profile := pcfsbi.BuildNFProfile(cfg.NFInstanceID, relProfile,
-				pcfsbi.NpcfSMPolicyControlCatalog(), pcfsbi.NpcfUEPolicyControlCatalog(),
-				pcfsbi.NpcfAMPolicyControlCatalog(), pcfsbi.NpcfPolicyAuthorizationCatalog())
-			if err := nrfClient.RegisterAndStartHeartbeat(ctx, profile, 45*time.Second); err != nil {
-				logger.Warn("NRF registration failed (continuing without NRF)",
-					"nrf_addr", nrfAddr, "error", err,
-					"spec_ref", "TS 29.510 §5.2.2.2.2",
-				)
+			// UE policy push: the serving AMF is found through the NRF and
+			// reached over mTLS. Ref: TS 29.525 §4.2.2.1.
+			sbiSrv.WithAMFDiscovery(nrfClient, nrfHTTPClient)
+			register = func() {
+				profile := pcfsbi.BuildNFProfile(cfg.NFInstanceID, relProfile,
+					pcfsbi.NpcfSMPolicyControlCatalog(), pcfsbi.NpcfUEPolicyControlCatalog(),
+					pcfsbi.NpcfAMPolicyControlCatalog(), pcfsbi.NpcfPolicyAuthorizationCatalog())
+				if err := nrfClient.RegisterAndStartHeartbeat(ctx, profile, 45*time.Second); err != nil {
+					logger.Warn("NRF registration failed (continuing without NRF)",
+						"nrf_addr", nrfAddr, "error", err,
+						"spec_ref", "TS 29.510 §5.2.2.2.2",
+					)
+				}
 			}
 		}
 	}
+
+	go func() {
+		if err := sbiSrv.Start(ctx); err != nil {
+			logger.Error("SBI server error", "error", err)
+		}
+	}()
+
+	register()
 
 	logger.Info("PCF ready")
 

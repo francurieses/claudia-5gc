@@ -106,6 +106,13 @@ func (u *UEContext) StopPendingSMReleaseGuards() {
 func (u *UEContext) ClearPendingSMRelease(psi uint8) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	return u.ClearPendingSMReleaseLocked(psi)
+}
+
+// ClearPendingSMReleaseLocked is ClearPendingSMRelease for a caller that
+// already holds u.mu (Lock), so that the entry goes away atomically with the
+// PDU session it belongs to.
+func (u *UEContext) ClearPendingSMReleaseLocked(psi uint8) bool {
 	e, ok := u.pendingSMRelease[psi]
 	if !ok {
 		return false

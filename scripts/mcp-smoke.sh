@@ -355,10 +355,10 @@ ok "mcp_info: counts, mode and every upstream reachable" mcp_info '{}' \
 ok "core_health: every NF healthy, dependencies up" core_health '{}' \
   '((.nfs | length) >= 11) and ([.nfs[] | select(.healthy != true)] | length == 0) and (.summary.unhealthy == 0) and (.dependencies.portal.store == "up") and (.dependencies.loki.reachable == true) and (.dependencies.jaeger.reachable == true) and (.dependencies.prometheus.reachable == true)'
 ok "deployment_status: UERANSIM running" deployment_status '{}' '.mode == "ueransim" and .ueransim.running == true'
-ok "subscriber_list: >= 2 subscribers, every key redacted" subscriber_list '{}' \
-  'length >= 2 and all(.[]; .k == "<redacted>" and .opc == "<redacted>" and .sqn == "<redacted>")'
-ok "subscriber_get $SUPI: keys redacted, RFSP shown" subscriber_get "{\"supi\":\"$SUPI\"}" \
-  '.subscriber.supi == "'"$SUPI"'" and .subscriber.k == "<redacted>" and .subscriber.opc == "<redacted>" and .rfsp_override.rfsp != null'
+ok "subscriber_list: >= 2 subscribers, no key field" subscriber_list '{}' \
+  'length >= 2 and all(.[]; ((has("k") or has("opc") or has("op")) | not) and .k_set == true and .opc_set == true and .sqn == "<redacted>")'
+ok "subscriber_get $SUPI: no key field, RFSP shown" subscriber_get "{\"supi\":\"$SUPI\"}" \
+  '.subscriber.supi == "'"$SUPI"'" and ((.subscriber | has("k") or has("opc") or has("op")) | not) and .subscriber.k_set == true and .subscriber.opc_set == true and .rfsp_override.rfsp != null'
 ok "config_view: slices restart_required, slice_qos runtime" config_view '{}' \
   '.sections.slices.change == "restart_required" and .sections.slice_qos.change == "runtime" and (.sections.dnns.value | length) > 0'
 ok "pws_list" pws_list '{}' 'type == "array"'
@@ -464,7 +464,7 @@ else
 fi
 ok "subscriber_profile_update dry-run: previous values, UE will be deregistered" subscriber_profile_update \
   "{\"supi\":\"$SUPI2\",\"fields\":{\"ambr_dl\":\"200 Mbps\"}}" \
-  '.dry_run == true and .plan.ue_will_be_deregistered == true and .plan.previous.ambr_dl != null and .plan.previous.k == "<redacted>"'
+  '.dry_run == true and .plan.ue_will_be_deregistered == true and .plan.previous.ambr_dl != null and .plan.previous.k_set == true and (.plan.previous | has("k") or has("opc") | not)'
 refused "subscriber_profile_update key field refused" subscriber_profile_update "{\"supi\":\"$SUPI2\",\"fields\":{\"k\":\"00\"}}" "cannot be set"
 ok "pdu_session_qos_set dry-run: previous 5QI 9, new 7" pdu_session_qos_set \
   "{\"supi\":\"$SUPI\",\"pdu_session_id\":1,\"new5qi\":7,\"reason\":\"mcp-e2e\"}" \
@@ -492,9 +492,7 @@ refused "af_qos_session_create unknown UE IP refused" af_qos_session_create \
 refused "af_qos_session_get invalid subscription id refused" af_qos_session_get '{"scs_as_id":"mcp","subscription_id":"a/b"}' "must match"
 refused "af_qos_session_delete invalid scs_as_id refused" af_qos_session_delete '{"scs_as_id":"","subscription_id":"x"}' "must match"
 call af_qos_session_get '{"scs_as_id":"mcp","subscription_id":"mcp-smoke-none"}'
-if printf '%s' "$LAST_ERR" | grep -q '401\|UNAUTHORIZED'; then
-  skip "af_qos_session_get unknown subscription answers 404" "NEF-002: the NEF rejects every NRF-issued token with 401"
-elif printf '%s' "$LAST_ERR" | grep -q '404\|NOT_FOUND\|not found'; then
+if ! printf '%s' "$LAST_ERR" | grep -q '401\|UNAUTHORIZED' && printf '%s' "$LAST_ERR" | grep -q '404\|NOT_FOUND\|not found'; then
   pass af_qos_session_get "af_qos_session_get unknown subscription answers 404"
 else
   fail af_qos_session_get "af_qos_session_get unknown subscription answers 404" "${LAST_ERR:-not refused}"
@@ -648,9 +646,7 @@ if [ "$DISRUPT" = "1" ]; then
   fi
   if [ -n "$S1_IP" ]; then
     cconf af_qos_session_create "{\"scs_as_id\":\"mcp\",\"ue_ipv4\":\"$S1_IP\",\"qos_reference\":\"qos-ref-1\",\"confirm\":true}"
-    if printf '%s' "$LAST_ERR" | grep -q '401\|UNAUTHORIZED'; then
-      skip "af_qos_session_create/get/delete confirm" "NEF-002: the NEF rejects every NRF-issued token with 401"
-    elif [ -n "$LAST_ERR" ]; then
+    if [ -n "$LAST_ERR" ]; then
       fail af_qos_session_create "af_qos_session_create confirm" "$LAST_ERR"
     else
       AF_ID=$(tjr '.subscription_id // .subscriptionId // .id // empty')
@@ -789,8 +785,8 @@ if [ -n "$LAB_URL" ]; then
     cconf subscriber_provision "$(printf '%s' "$PROV" | jq -c '. + {confirm:true}')"
     chk subscriber_provision "subscriber_provision confirm: created" '.created == true'
     if printf '%s' "$LAST_TEXT" | grep -q "$LAB_K\|$LAB_OPC"; then fail subscriber_provision "subscriber_provision confirm does not echo the keys" "key hex in the output"; else pass subscriber_provision "subscriber_provision confirm does not echo the keys"; fi
-    ok "subscriber_get $LAB_SUPI: present, keys redacted" subscriber_get "{\"supi\":\"$LAB_SUPI\"}" \
-      '.subscriber.supi == "'"$LAB_SUPI"'" and .subscriber.k == "<redacted>" and .subscriber.opc == "<redacted>"'
+    ok "subscriber_get $LAB_SUPI: present, no key field" subscriber_get "{\"supi\":\"$LAB_SUPI\"}" \
+      '.subscriber.supi == "'"$LAB_SUPI"'" and ((.subscriber | has("k") or has("opc") or has("op")) | not) and .subscriber.k_set == true and .subscriber.opc_set == true'
     gap_wait
     refused "subscriber_provision of an existing SUPI is refused" subscriber_provision "$(printf '%s' "$PROV" | jq -c '. + {confirm:true}')" "already exists"
     LAST_CONF=$(date +%s)

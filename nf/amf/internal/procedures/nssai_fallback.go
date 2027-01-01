@@ -178,6 +178,7 @@ func (h *RegistrationHandler) restrictNSSAAForUnsupportedUE(ctx context.Context,
 	if h.nssaa == nil || ueSupportsNSSAA(ue) {
 		return false
 	}
+	h.DropNSSAAForUnsupportedUE(ue)
 	ue.PendingNSSAA = nil
 	var kept []amfctx.SNSSAISubscribed
 	removed := false

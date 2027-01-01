@@ -15,6 +15,7 @@ package features_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -65,9 +66,9 @@ func (s *ntsrSender) SendInitialContextSetupRequest(_ *amfctx.UEContext, nasPDU 
 	return nil
 }
 
-// DeleteSMContext mirrors cmd/amf HTTPSMFClient.DeleteSMContext (SM context
+// ReleaseSMContext mirrors the rel17 DELETE of cmd/amf HTTPSMFClient (SM context
 // release, TS 29.502 §5.2.2.4) against the in-process SMF.
-func (s *ntsrSender) DeleteSMContext(ctx context.Context, ref string) error {
+func (s *ntsrSender) ReleaseSMContext(ctx context.Context, ref string, _ nasmsg.SMContextReleaseData) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete,
 		s.w.smf.URL+"/nsmf-pdusession/v1/sm-contexts/"+ref, nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -100,9 +101,12 @@ func (s *ntsrSender) ActivateSMContext(ctx context.Context, ref string) ([]byte,
 		if strings.Contains(resp.Header.Get("Content-Type"), "json") {
 			var pd struct {
 				Cause string `json:"cause"`
+				Error struct {
+					Cause string `json:"cause"`
+				} `json:"error"`
 			}
 			if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096)); rerr == nil && json.Unmarshal(raw, &pd) == nil {
-				e.cause = pd.Cause
+				e.cause = cmp.Or(pd.Error.Cause, pd.Cause)
 			}
 		}
 		return nil, e
@@ -138,6 +142,7 @@ func (e *ntsrActivateError) SMFApplicationCause() string { return e.cause }
 type ntsrFailSpec struct {
 	status int
 	cause  string // "" = no body
+	nested bool   // SmContextUpdateError body (TS 29.502 §6.1.6.2)
 }
 
 type ntsrWorld struct {
@@ -183,7 +188,7 @@ func (w *ntsrWorld) reset() {
 		// /nsmf-pdusession/v1/sm-contexts/{ref}/modify
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		// SM context release: DELETE /nsmf-pdusession/v1/sm-contexts/{ref}
-		// (the AMF HTTPSMFClient.DeleteSMContext wire contract).
+		// (the AMF HTTPSMFClient rel17 release wire contract).
 		if r.Method == http.MethodDelete && len(parts) == 4 && parts[2] == "sm-contexts" {
 			w.mu.Lock()
 			w.released = append(w.released, parts[3])
@@ -208,6 +213,14 @@ func (w *ntsrWorld) reset() {
 		spec, scripted := w.failSpec[ref]
 		w.mu.Unlock()
 		if scripted {
+			if spec.nested {
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(spec.status)
+				_ = json.NewEncoder(rw).Encode(map[string]any{
+					"error":      map[string]any{"status": spec.status, "cause": spec.cause},
+					"upCnxState": "DEACTIVATED"})
+				return
+			}
 			if spec.cause != "" {
 				rw.Header().Set("Content-Type", "application/problem+json")
 				rw.WriteHeader(spec.status)

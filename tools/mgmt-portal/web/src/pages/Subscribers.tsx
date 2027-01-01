@@ -12,6 +12,7 @@ import {
   setSubscriberRFSP,
   resetSubscriberRFSP,
   type Subscriber,
+  type SubscriberInput,
   type SNSSAI,
 } from '../lib/api'
 import {
@@ -67,12 +68,12 @@ function sliceVariant(name: string): BadgeVariant {
   return SLICE_VARIANT[name] ?? 'info'
 }
 
-type FormData = Omit<Subscriber, 'sqn' | 'amf'> & { sqn: string; amf: string }
+type FormData = SubscriberInput & { k: string; opc: string }
 
 const emptyForm = (): FormData => ({
   supi: '',
   k: '',
-  opc: 'cd63cb71954a9f4e48a5994e37a02baf',
+  opc: '',
   amf: 'b9b9',
   sqn: '000000000020',
   slices: [SLICE_PRESETS.internet],
@@ -129,7 +130,7 @@ export default function Subscribers() {
   })
 
   const updateMut = useMutation({
-    mutationFn: ({ supi, data }: { supi: string; data: Partial<Subscriber> }) =>
+    mutationFn: ({ supi, data }: { supi: string; data: SubscriberInput }) =>
       updateSubscriber(supi, data),
     onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ['subscribers'] })
@@ -152,7 +153,9 @@ export default function Subscribers() {
   })
 
   const openEdit = (sub: Subscriber) => {
-    setForm({ ...sub, sqn: sub.sqn || '000000000001', amf: sub.amf || '8000' })
+    // The API does not return K / OPc: the fields start empty and empty means "keep".
+    const { k_set: _k, opc_set: _opc, ...rest } = sub
+    setForm({ ...rest, k: '', opc: '', sqn: sub.sqn || '000000000001', amf: sub.amf || '8000' })
     setEditSUPI(sub.supi)
     setShowForm(true)
   }
@@ -258,27 +261,35 @@ export default function Subscribers() {
               )}
             </Field>
 
-            <Field label="K (hex 32)">
+            <Field
+              label="K (hex 32)"
+              hint={editSUPI ? 'Not shown. Leave empty to keep the stored key.' : undefined}
+            >
               {({ id, describedBy, invalid }) => (
                 <Input
                   id={id}
                   aria-describedby={describedBy}
                   invalid={invalid}
                   value={form.k}
-                  onChange={e => setForm(f => ({ ...f, k: e.target.value }))}
+                  onChange={e => setForm(f => ({ ...f, k: e.target.value.trim() }))}
+                  autoComplete="off"
                   className="font-mono text-xs"
                 />
               )}
             </Field>
 
-            <Field label="OPc (hex 32)">
+            <Field
+              label="OPc (hex 32)"
+              hint={editSUPI ? 'Not shown. Leave empty to keep the stored value.' : undefined}
+            >
               {({ id, describedBy, invalid }) => (
                 <Input
                   id={id}
                   aria-describedby={describedBy}
                   invalid={invalid}
                   value={form.opc}
-                  onChange={e => setForm(f => ({ ...f, opc: e.target.value }))}
+                  onChange={e => setForm(f => ({ ...f, opc: e.target.value.trim() }))}
+                  autoComplete="off"
                   className="font-mono text-xs"
                 />
               )}
@@ -424,7 +435,7 @@ export default function Subscribers() {
           <TableHead>
             <TableRow>
               <TableHeaderCell>SUPI</TableHeaderCell>
-              <TableHeaderCell>K (partial)</TableHeaderCell>
+              <TableHeaderCell>Keys</TableHeaderCell>
               <TableHeaderCell>Slices / DNN</TableHeaderCell>
               <TableHeaderCell>UE-AMBR UL/DL</TableHeaderCell>
               <TableHeaderCell>RFSP</TableHeaderCell>
@@ -443,7 +454,7 @@ export default function Subscribers() {
                 <TableRow key={sub.supi}>
                   <TableCell mono>{sub.supi}</TableCell>
                   <TableCell mono className="text-muted-fg">
-                    {sub.k ? sub.k.slice(0, 8) + '…' : '—'}
+                    {sub.k_set && sub.opc_set ? 'set' : 'missing'}
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1">

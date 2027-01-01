@@ -58,6 +58,7 @@ back to the operator-default QoS. Details on slices: [`getting-started.md`](gett
 | `STORE_CONNECT_TIMEOUT` | Go duration (empty = `60s`; `0` = one attempt) | AMF, SMF, AUSF, NRF | How long the NF retries its Postgres/Redis at startup (backoff 1 s → 5 s, each attempt bounded to 10 s, SIGTERM stops the wait cleanly). A reachable store adds no delay. Invalid value = startup error. `shared/storewait` |
 | `STORE_REQUIRED` | bool (empty = `true`) | AMF, SMF, AUSF, NRF | When the store stays unreachable for the whole timeout: `true` = log ERROR `<store> unavailable after …, exiting so the container restart policy retries` and exit 1 (compose restarts the NF); `false` = keep the old in-memory fallback (same WARN text as before). Unset `DATABASE_URL` / `REDIS_URL` = in-memory dev mode as before, no wait. A migration error is never retried and also exits when required |
 | `URSP_ENABLED` | bool (empty = AMF config) | AMF | Toggle URSP delivery. Empty (default) = `features.ursp_enabled` in `nf/amf/config/dev.yaml` (shipped `false`); `true`/`false` overrides it for the run |
+| `AMF_EXPOSE_NAS_KEYS` | bool `true`/`false`/`1`/`0` (empty = AMF config, default off) | AMF | Dev only: serve a UE's NAS keys on `GET :9002/amf/v1/ue-contexts/{supi}/nas-keys`, without authentication. Overrides `security.expose_nas_keys` in both directions, in both release profiles; any other value is a start-up error. Not passed by `docker-compose.yml`: on a compose stack use the config file |
 | `NETWORK_NAME` / `NETWORK_SHORT_NAME` | string (empty = AMF config) | AMF | Operator name pushed to every UE in a Configuration Update Command after Registration Complete (TS 24.501 §8.2.19). Empty (default) = `operator.network_full_name` / `network_short_name` in `nf/amf/config/dev.yaml` (shipped `ClaudIA`); short name falls back to the full name |
 | `UE_COUNT` | int (default 1) | UERANSIM / UDR seeding | Number of UEs to simulate/seed |
 | `RAN` | enum `none`\|`ueransim`\|`packetrusher`\|`both` (default `none`) | root Makefile | Which RAN simulators start next to the core |
@@ -85,6 +86,9 @@ Per-NF YAML config lives in `nf/<nf>/config/dev.yaml`.
 | Key | File | Description |
 |---|---|---|
 | `served_tacs` (list of ints, default `[1]`) | `nf/amf/config/dev.yaml` | Registration area advertised as the TAI list (IEI 0x54) in every Registration Accept. Must cover every TAC the connected gNBs broadcast; the UE's current TAC is always appended if missing. Ref: TS 24.501 §9.11.3.9 |
+| `overload_control.start_threshold` (default `0` = off), `stop_threshold` (`0`, below start), `window_secs` (`10`), `stop_hold_secs` (`10`), `overload_action` (`reject-rrc-cr-signalling` \| `reject-non-emergency-mo-dt` \| `permit-emergency-and-mt-only` \| `permit-high-priority-and-mt-only`), `traffic_load_reduction_percent` (`0`), `t3346_min_secs` (`900`), `t3346_max_secs` (`1800`) | `nf/amf/config/dev.yaml` | AMF overload control: thresholds are initial messages per window; T3346 is the back-off sent with a congestion reject. An invalid value or unknown key stops the AMF at start-up. Ref: TS 23.501 §5.19 |
+| `sbi.api_root` (https URL) | `nf/amf/config/dev.yaml` | Base of the AMF callback URIs (SM context status, UDM notifications). The AMF also registers this host and port in the NRF, where the PCF finds it to push UE policies. Its host must be a name in the AMF certificate; the fallback built from the container host name (`amf.local`) is not, and callbacks then fail TLS. A deployment with another host name must set it |
+| `ue_policy_delivery.t3501` (default `35s`), `retry_limit` (`3`), `retry_backoff` (`2s`), `busy_retry_budget` (`60s`), `max_policy_size` (`8188`) | `nf/pcf/config/dev.yaml` | UE policy push: T3501 (keep above the AMF paging guard, 30 s), bounded retry of a failed Namf request, time budget while the AMF answers 409 busy, largest container in octets (a larger one is not sent). TS 24.501 §D.2.1, TS 29.525 §4.2.2.2.1.0 |
 | `roaming.enabled`, `roaming.sepp_address` (host:port of the SEPP SBI), `roaming.home_plmns[]` (`plmn{mcc,mnc}`, `ausf_api_root`, `udm_api_root`) | `nf/amf/config/dev.yaml` | Roaming registration over N32: UEs whose home PLMN is listed are authenticated/registered at the home AUSF/UDM via the SEPP (`3gpp-Sbi-Target-apiRoot` + `3gpp-Sbi-Originating-Network-Id`); an unlisted foreign PLMN is rejected with 5GMM #11. `enabled: false` or no block = off |
 | `n32.partners[]`, `n32.partners_file`, `n32.tls.cert_file`/`key_file` (default `/etc/5gc/pki/n32/local/sepp.crt\|key`) | `nf/sepp/config/dev.yaml` | SEPP roaming partners (same schema as the partners file; file entries win per PLMN) and own N32 certificate, required once a partner exists (no fallback to the SBI certificate). **Removed:** `n32.roaming_partners`, `n32.peers`, `n32.tls.ca_file` (rejected at load; each partner now carries its own `n32.ca_file` trust anchor). |
 | `roaming.home_plmns[].smf_api_root` / partners `home_nfs.smf_api_root` (https URL, no path, host in the home PLMN domain) | `nf/amf/config/dev.yaml` | Home SMF API root. When set, the AMF sends a roamer's PDU session to the V-SMF with the home SMF URI, home S-NSSAI and full DNN. Optional in the partners file, but a roaming partner **without** it makes the AMF reject the roamer's PDU session (fail closed: DL NAS TRANSPORT 5GMM #90; the SMF is never contacted). The user plane runs V-UPF -> N9 -> H-UPF to the home data network. |
@@ -122,6 +126,9 @@ Per-NF YAML config lives in `nf/<nf>/config/dev.yaml`.
 - **URSP delivery** is a build-time switch — see [`getting-started.md`](getting-started.md) → *Compile with / without URSP policy delivery*.
 - **AMF `null_ciphering`** (NEA0) is a development switch for simulators that require it — see
   [`getting-started.md`](getting-started.md) → *Security debug flags (AMF)*. Never enable it outside a lab.
+- **AMF `expose_nas_keys`** (`security.expose_nas_keys` in `nf/amf/config/dev.yaml`, default `false`; env `AMF_EXPOSE_NAS_KEYS`) is a development switch
+  that serves NAS keys for Wireshark decryption — see [`getting-started.md`](getting-started.md) → *Security debug flags (AMF)*. Never enable it outside a lab.
+  Switching it off protects only this export: the rest of the AMF management port 9002 is plain HTTP without authentication.
 - **AMF NAS ciphering order**: `nas_security.ciphering_order` in `nf/amf/config/dev.yaml` (default `NEA2, NEA1, NEA3, NEA0`), overridden by env `AMF_NAS_CIPHERING_ORDER`. The first algorithm the UE supports is selected; NEA0..NEA3, no duplicates; an invalid value stops the AMF at start; NEA0 first logs a Warn. A UE with no common algorithm is rejected (#23).
 - **AMF NAS integrity order**: `nas_security.integrity_order` in `nf/amf/config/dev.yaml` (default `NIA2, NIA1, NIA3`), overridden by env `AMF_NAS_INTEGRITY_ORDER`. The first algorithm the UE supports is selected; NIA1..NIA3 only (NIA0, NIA4-7, duplicates, empty stop the AMF at start). A UE with no common algorithm is rejected (#23).
 - **AMF uplink NAS integrity enforcement**: `nas_security.integrity_enforcement: strict|relaxed` in `nf/amf/config/dev.yaml` (default `strict`), overridden by env `AMF_NAS_INTEGRITY_ENFORCEMENT`. `strict` discards unprotected or integrity-failing uplink NAS after the first verified message (TS 24.501 §4.4.4.3); `relaxed` only logs and processes them (debug only, startup Warn). Any other value stops the AMF at start-up.
@@ -130,7 +137,16 @@ Per-NF YAML config lives in `nf/<nf>/config/dev.yaml`.
 
 All SBI traffic uses mutual TLS over HTTP/2. Certificates are in `pki/`, mounted into each
 container as `/etc/5gc/pki/<nf>.crt|.key`; the CA is `pki/ca.crt`. `make pki` regenerates the
-development PKI. N32 (roaming) uses a separate PKI under `pki/n32/` (`local/` own CA and SEPP certificate, `peers/<mcc>-<mnc>/ca.crt` partner trust anchors, `testpeer/` for the opt-in test peer); the SBI CA is never trusted on N32. See [`n32-interop-profile.md`](n32-interop-profile.md). OAuth2 access tokens are issued by the NRF.
+development PKI.
+
+Each SBI NF reads `sbi.tls.cert_file`, `sbi.tls.key_file` and `sbi.tls.ca_file`. The SBI listener
+requires a client certificate signed by `ca_file`, so any tool that calls an SBI port must present
+one. When TLS is set, only one of `cert_file`/`key_file`, or an empty, missing or invalid `ca_file`,
+is an error: NRF, AMF, UDR, UDM, AUSF, SMF and PCF exit at start-up; NSSF, SMSF, BSF, NEF, LMF and
+SEPP log an error and do not open the SBI listener, while the process stays up. With neither
+`cert_file` nor `key_file` set, the servers use cleartext HTTP/2 (h2c), for development and tests only.
+
+N32 (roaming) uses a separate PKI under `pki/n32/` (`local/` own CA and SEPP certificate, `peers/<mcc>-<mnc>/ca.crt` partner trust anchors, `testpeer/` for the opt-in test peer); the SBI CA is never trusted on N32. See [`n32-interop-profile.md`](n32-interop-profile.md). OAuth2 access tokens are issued by the NRF.
 
 ## Compose profiles
 

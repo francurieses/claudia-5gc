@@ -100,6 +100,10 @@ const (
 	procAssocSetup = "PfcpAssociationSetup"
 	procHeartbeat  = "PfcpHeartbeat"
 	procRecovery   = "PfcpNodeLevelRecovery"
+	// Metric-only labels: held sessions flushed at re-association, and
+	// CreateSMContext rejects of the association gate.
+	procHeldRelease = "PfcpHeldSessionRelease"
+	procAssocGate   = "PfcpAssociationGate"
 
 	specAssocSetup = "TS 29.244 §6.2.6.2"
 	specHeartbeat  = "TS 29.244 §6.2.2"
@@ -163,8 +167,11 @@ func pfcpTimersFromConfig(n4 config.N4Config) pfcpNodeTimers {
 
 // pfcpAssociation is the supervised-UPF association state, guarded by mu.
 type pfcpAssociation struct {
-	mu               sync.Mutex
-	state            string
+	mu    sync.Mutex
+	state string
+	// ready is closed while state is ASSOCIATED and replaced by an open channel
+	// when the association is lost; CreateSMContext waits on it (assocWait).
+	ready            chan struct{}
 	peerNodeID       string
 	remoteRTS        time.Time // zero = unknown (baseline not yet learned)
 	associatedAt     time.Time
@@ -261,8 +268,121 @@ func (s *Server) RunPFCPNodeSupervisor(ctx context.Context) {
 
 func (s *Server) setAssocState(state string) {
 	s.assoc.mu.Lock()
-	s.assoc.state = state
+	s.assoc.setStateLocked(state)
 	s.assoc.mu.Unlock()
+}
+
+// setStateLocked changes the association state and keeps ready in step; the
+// caller holds mu.
+func (a *pfcpAssociation) setStateLocked(state string) {
+	switch {
+	case state == assocAssociated && a.state != assocAssociated:
+		close(a.ready)
+	case state != assocAssociated && a.state == assocAssociated:
+		a.ready = make(chan struct{})
+	}
+	a.state = state
+}
+
+// assocWait returns nil while ASSOCIATED, else the channel closed at the next
+// successful Association Setup.
+func (s *Server) assocWait() <-chan struct{} {
+	s.assoc.mu.Lock()
+	defer s.assoc.mu.Unlock()
+	if s.assoc.state == assocAssociated {
+		return nil
+	}
+	return s.assoc.ready
+}
+
+// storeSessionIfAssociated inserts sess unless the association was lost since
+// the request passed the gate. Checking under sessionMu closes the race with
+// beginRecovery, which leaves ASSOCIATED before it marks the sessions: an
+// insert is either seen by the marking or refused here.
+// Ref: TS 29.244 §6.2.6.1.
+func (s *Server) storeSessionIfAssociated(ref string, sess *Session) bool {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.assocGateActive.Load() && s.assocWait() != nil {
+		return false
+	}
+	sess.CreatedAt = time.Now()
+	s.sessions[ref] = sess
+	return true
+}
+
+// storeSessionOrHold inserts a session whose Accept can no longer be turned
+// into a gate reject (secondary authentication completion). Without a current
+// association it is held RELEASING like the sessions of a failed UPF, so it is
+// released with cause #39 after re-association and no N4 is sent for it.
+// Ref: TS 23.527 §4.3.3.
+func (s *Server) storeSessionOrHold(ctx context.Context, ref string, sess *Session) {
+	s.sessionMu.Lock()
+	held := s.assocGateActive.Load() && s.assocWait() != nil
+	if held {
+		s.holdSessionLocked(ref, sess)
+	}
+	s.sessions[ref] = sess
+	s.updateHeldGaugeLocked()
+	s.sessionMu.Unlock()
+	if held {
+		logging.NewProcedureLogger(ctx, s.logger, procRecovery).WarnContext(ctx,
+			"no PFCP association: new PDU session held RELEASING until re-association",
+			"interface", "N4", "direction", "OUT", "spec_ref", specRestorePeerFailure,
+			"supi", sess.SUPI, "pdu_session_id", sess.PDUSessionID, "seid", sess.SEID, "result", "OK")
+	}
+}
+
+// holdSessionLocked marks sess RELEASING and defers its AMF release to the next
+// Association Setup; the caller holds sessionMu.
+func (s *Server) holdSessionLocked(ref string, sess *Session) releaseTarget {
+	t := releaseTarget{ref: ref, sess: sess, supi: sess.SUPI, psi: sess.PDUSessionID, seid: sess.SEID}
+	sess.State = sessionStateReleasing
+	sess.n4Held = true
+	s.heldReleases = append(s.heldReleases, t)
+	return t
+}
+
+// takeHeldLocked empties the held set and returns the sessions that still
+// exist, now N4Stale: the UPF drops its sessions on the repeated Association
+// Setup (TS 29.244 §6.2.6.2.2). The caller holds sessionMu.
+func (s *Server) takeHeldLocked() []releaseTarget {
+	var out []releaseTarget
+	for _, t := range s.heldReleases {
+		if s.sessions[t.ref] != t.sess {
+			continue // deleted meanwhile: nothing to release
+		}
+		t.sess.N4Stale, t.sess.n4Held = true, false
+		out = append(out, t)
+	}
+	s.heldReleases = nil
+	s.updateHeldGaugeLocked()
+	return out
+}
+
+// updateHeldGaugeLocked publishes the number of held sessions that still exist;
+// the caller holds sessionMu.
+func (s *Server) updateHeldGaugeLocked() {
+	n := 0
+	for _, t := range s.heldReleases {
+		if s.sessions[t.ref] == t.sess {
+			n++
+		}
+	}
+	metrics.SMFPDUSessionsHeld.Set(float64(n))
+}
+
+// startRelease runs releaseSessions on its own goroutine (the supervisor never
+// waits for it).
+func (s *Server) startRelease(ctx context.Context, targets []releaseTarget) {
+	if len(targets) == 0 {
+		return
+	}
+	s.releaseWG.Add(1)
+	go func() {
+		defer s.releaseWG.Done()
+		s.releaseSessions(ctx, targets)
+	}()
 }
 
 // peerUPFAddr resolves the configured UPF N4 address.
@@ -415,15 +535,20 @@ func (s *Server) runAssociationSetup(ctx context.Context) bool {
 		upFeatNames = pfcpx.SetUPFeatures(rsp.UPFunctionFeatures)
 	}
 
+	// Held sessions become N4Stale in the same critical section that makes the
+	// association current, so no woken CreateSMContext can see them otherwise.
+	s.sessionMu.Lock()
+	held := s.takeHeldLocked()
+	heldCorrID := s.heldCorrID
 	s.assoc.mu.Lock()
-	s.assoc.state = assocAssociated
 	s.assoc.peerUPFeaturesRaw = upFeatRaw
 	s.assoc.peerUPFeatures = upFeatNames
 	s.assoc.peerNodeID = peerNode
 	s.assoc.associatedAt = time.Now()
 	s.assoc.missingRTSWarned = false
+	s.assoc.setStateLocked(assocAssociated)
 	s.assoc.mu.Unlock()
-	s.firstAssocOnce.Do(func() { close(s.firstAssoc) })
+	s.sessionMu.Unlock()
 
 	log.InfoContext(ctx, "PFCP Association Setup accepted",
 		"interface", "N4", "direction", "IN", "spec_ref", specAssocSetup,
@@ -434,6 +559,15 @@ func (s *Server) runAssociationSetup(ctx context.Context) bool {
 		"peer_up_features_octets", len(upFeatRaw),
 		"duration_ms", time.Since(start).Milliseconds())
 	metrics.ProcedureTotal.WithLabelValues("SMF", procAssocSetup, "OK").Inc()
+	if len(held) > 0 {
+		relCtx := logging.WithCorrelationID(ctx, heldCorrID)
+		logging.NewProcedureLogger(relCtx, s.logger, procRecovery).InfoContext(relCtx,
+			"PFCP re-associated — releasing held PDU sessions",
+			"interface", "Namf-mgmt", "direction", "OUT", "spec_ref", specRestorePeerFailure,
+			"result", "OK", "held_sessions", len(held))
+		metrics.ProcedureTotal.WithLabelValues("SMF", procHeldRelease, "OK").Add(float64(len(held)))
+		s.startRelease(relCtx, held)
+	}
 	s.releaseOrphansOfPreviousRun(ctx)
 	return true
 }
@@ -555,8 +689,10 @@ type releaseTarget struct {
 
 // beginRecovery handles a detection event (peer restart or failure): the
 // association leaves ASSOCIATED (idempotent: a second detection is a no-op),
-// affected sessions are moved to RELEASING under sessionMu and a release worker
-// is started asynchronously (the supervisor never waits for it).
+// affected sessions are moved to RELEASING under sessionMu. On a restart a
+// release worker starts at once (asynchronously); on a failure the AMF release
+// is held until the next Association Setup, so the UE re-establishes against a
+// working UPF.
 //
 // Restart (new RTS later than the stored one, enforced by observePeerRTS):
 // sessions N4-established before the new UPF RTS are stale (cutoff = new UPF
@@ -569,7 +705,7 @@ func (s *Server) beginRecovery(ctx context.Context, cause string, oldRTS, newRTS
 		s.assoc.mu.Unlock()
 		return false
 	}
-	s.assoc.state = assocRecovering
+	s.assoc.setStateLocked(assocRecovering)
 	s.assoc.remoteRTS = time.Time{}
 	s.assoc.missingRTSWarned = false
 	s.assoc.mu.Unlock()
@@ -579,6 +715,11 @@ func (s *Server) beginRecovery(ctx context.Context, cause string, oldRTS, newRTS
 
 	restart := cause == causePeerRestart
 	allSessions := !restart
+	if !restart {
+		s.sessionMu.Lock()
+		s.heldCorrID = logging.CorrelationID(ctx)
+		s.sessionMu.Unlock()
+	}
 	targets := s.markSessionsReleasing(newRTS, allSessions, restart)
 
 	spec := specDetect
@@ -586,7 +727,11 @@ func (s *Server) beginRecovery(ctx context.Context, cause string, oldRTS, newRTS
 	if restart {
 		restoreRef = specRestorePeerRestart
 	}
-	log.WarnContext(ctx, "PFCP peer restart/failure detected — releasing affected PDU sessions",
+	msg := "PFCP peer restart/failure detected — releasing affected PDU sessions"
+	if !restart && len(targets) > 0 {
+		msg = "PFCP peer failure detected — PDU sessions held RELEASING until re-association"
+	}
+	log.WarnContext(ctx, msg,
 		"interface", "N4", "direction", "IN", "spec_ref", spec,
 		"cause", cause, "old_rts", fmtRTS(oldRTS), "new_rts", fmtRTS(newRTS),
 		"stale_sessions", len(targets), "restoration_spec_ref", restoreRef)
@@ -597,12 +742,8 @@ func (s *Server) beginRecovery(ctx context.Context, cause string, oldRTS, newRTS
 	default:
 	}
 
-	if len(targets) > 0 {
-		s.releaseWG.Add(1)
-		go func() {
-			defer s.releaseWG.Done()
-			s.releaseSessions(ctx, targets)
-		}()
+	if restart {
+		s.startRelease(ctx, targets)
 	}
 	return true
 }
@@ -610,7 +751,8 @@ func (s *Server) beginRecovery(ctx context.Context, cause string, oldRTS, newRTS
 // markSessionsReleasing selects the stale sessions under sessionMu and moves
 // them to RELEASING (the state transition is the idempotency guard). With all
 // set every non-RELEASING session is selected, otherwise those whose N4
-// establishment time (CreatedAt fallback) is before cutoff.
+// establishment time (CreatedAt fallback) is before cutoff. Without n4Stale
+// (peer failure) the sessions are also put in the held set.
 func (s *Server) markSessionsReleasing(cutoff time.Time, all, n4Stale bool) []releaseTarget {
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
@@ -626,13 +768,16 @@ func (s *Server) markSessionsReleasing(cutoff time.Time, all, n4Stale bool) []re
 		if !all && !established.Before(cutoff) {
 			continue
 		}
-		sess.State = sessionStateReleasing
 		s.clearDLPagingLocked(sess)
-		if n4Stale {
-			sess.N4Stale = true
+		if !n4Stale {
+			out = append(out, s.holdSessionLocked(ref, sess))
+			continue
 		}
+		sess.State = sessionStateReleasing
+		sess.N4Stale = true
 		out = append(out, releaseTarget{ref: ref, sess: sess, supi: sess.SUPI, psi: sess.PDUSessionID, seid: sess.SEID})
 	}
+	s.updateHeldGaugeLocked()
 	return out
 }
 
@@ -671,7 +816,19 @@ func (s *Server) releaseOne(ctx, runCtx context.Context, t releaseTarget) {
 		"interface", "Namf-mgmt", "direction", "OUT", "spec_ref", specAMFRelease,
 		"supi", t.supi, "pdu_session_id", t.psi, "seid", t.seid,
 	}
-	err := s.requestAMFRelease(ctx, t.supi, t.psi, amfReleaseCause36)
+	// Serialised with CreateSMContext for this PSI: a session already replaced
+	// or deleted gets no AMF call, which would hit the new PDU session.
+	unlock := s.lockEstablishment(t.supi, t.psi)
+	defer unlock()
+	s.sessionMu.Lock()
+	current := s.sessions[t.ref] == t.sess
+	s.sessionMu.Unlock()
+	if !current {
+		log.DebugContext(ctx, "release skipped: PDU session replaced or deleted meanwhile",
+			append(attrs, "result", "OK")...)
+		return
+	}
+	err := s.requestAMFRelease(ctx, t.supi, t.psi, amfReleaseCause39)
 	if err == nil {
 		log.InfoContext(ctx, "AMF asked to release PDU session after UPF restart/failure",
 			append(attrs, "result", "OK")...)
@@ -681,7 +838,16 @@ func (s *Server) releaseOne(ctx, runCtx context.Context, t releaseTarget) {
 	log.WarnContext(ctx, "AMF release failed — releasing SM context locally (known limitation)",
 		append(attrs, "result", "FAILURE", "cause", causeAMFReleaseFailed, "error", err)...)
 	metrics.ProcedureTotal.WithLabelValues("SMF", procRecovery, "FAILURE").Inc()
-	s.releaseSessionLocal(ctx, t.ref, t.sess, true)
+	if !s.releaseSessionLocal(ctx, t.ref, t.sess, true) {
+		return
+	}
+	// A 404 means the AMF holds no such session: nothing to notify.
+	var relErr *amfReleaseError
+	if errors.As(err, &relErr) && relErr.status == http.StatusNotFound {
+		return
+	}
+	s.notifySessionReleased(t.ref, t.sess, causeRelDueToReactivation,
+		notifyTriggerAMFReleaseFailed, logging.CorrelationID(ctx))
 }
 
 // startReleaseGuard arms the RELEASING-session safety timer: when the AMF
@@ -717,6 +883,8 @@ func (s *Server) startReleaseGuard(runCtx, relCtx context.Context, t releaseTarg
 				"interface", "N11", "direction", "OUT", "spec_ref", specAMFRelease,
 				"supi", t.supi, "pdu_session_id", t.psi, "seid", t.seid,
 				"result", "OK", "cause", "RELEASE_GUARD_EXPIRED", "guard_ms", guard.Milliseconds())
+			s.notifySessionReleased(t.ref, t.sess, causeRelDueToReactivation,
+				notifyTriggerReleaseGuard, logging.CorrelationID(relCtx))
 		}
 	}()
 }
@@ -726,7 +894,7 @@ func (s *Server) startReleaseGuard(runCtx, relCtx context.Context, t releaseTarg
 func (s *Server) WaitReleaseGuards() { s.guardWG.Wait() }
 
 // amfReleaseCause36 is 5GSM cause #36 "regular deactivation" (TS 24.501
-// §9.11.4.2), kept by the operator/UPF-restart/handover release paths.
+// §9.11.4.2), used by the handover target-failed release (pfcp_ho.go).
 const amfReleaseCause36 uint8 = 36
 
 // amfReleaseError is a failed AMF management release call; retryable is true
@@ -837,21 +1005,4 @@ func (s *Server) skipN4ForReleasing(sess *Session, op string) bool {
 			"spec_ref", specRestore, "seid", sess.SEID, "supi", sess.SUPI)
 	}
 	return releasing
-}
-
-// warnIfNotAssociated logs a WARN and nudges an immediate Association Setup
-// attempt when a PDU session is created without a PFCP association. The
-// establishment still proceeds (MVP, the UPF does not enforce association).
-func (s *Server) warnIfNotAssociated(ctx context.Context, corrID string) {
-	st := s.PFCPAssociation().State
-	if st == assocAssociated {
-		return
-	}
-	s.logger.WarnContext(ctx, "no PFCP association with UPF — proceeding with PDU session establishment",
-		"procedure", procAssocSetup, "interface", "N4", "direction", "OUT",
-		"spec_ref", "TS 29.244 §6.2.6.1", "correlation_id", corrID, "association_state", st)
-	select {
-	case s.assocKick <- struct{}{}:
-	default:
-	}
 }

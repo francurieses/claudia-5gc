@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,10 +51,14 @@ type SNSSAI struct {
 	DNN string `json:"dnn,omitempty"` // preferred DNN for this slice (stored in subscription_am.snssais JSONB)
 }
 
+// Subscriber is the readable part of a subscriber record. It has no field for
+// the long-term key K or OPc on purpose: they must not leave the database
+// through an operator interface (TS 33.501 §5.8.1), so reads only say whether
+// they are set. Writes use SubscriberWrite.
 type Subscriber struct {
 	SUPI   string   `json:"supi"`
-	K      string   `json:"k"`
-	OPc    string   `json:"opc"`
+	KSet   bool     `json:"k_set"`
+	OPcSet bool     `json:"opc_set"`
 	AMF    string   `json:"amf"`
 	SQN    string   `json:"sqn"`
 	Slices []SNSSAI `json:"slices"`
@@ -65,12 +70,39 @@ type Subscriber struct {
 	GPSIs []string `json:"gpsis,omitempty"`
 }
 
+// SubscriberWrite is the body of a create or update request: the readable record
+// plus the key material, 32 hex digits each. On update an empty or absent key
+// keeps the stored one. KSet and OPcSet are ignored. Never encode or log it.
+type SubscriberWrite struct {
+	Subscriber
+	K   string `json:"k"`
+	OPc string `json:"opc"`
+}
+
+// ErrSubscriberNotFound is returned by an update without the full key material
+// for a SUPI that has no authentication row.
+var ErrSubscriberNotFound = errors.New("store: subscriber not found")
+
+// keyHexRe is a 128-bit key as hex digits (K: TS 33.501 §6.2.1, OPc: TS 35.206).
+var keyHexRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+
+// ValidateKeys checks the non-empty keys of w. The error names the field, never the value.
+func (w SubscriberWrite) ValidateKeys() error {
+	if w.K != "" && !keyHexRe.MatchString(w.K) {
+		return errors.New("k must be 32 hex digits")
+	}
+	if w.OPc != "" && !keyHexRe.MatchString(w.OPc) {
+		return errors.New("opc must be 32 hex digits")
+	}
+	return nil
+}
+
 // ---- Subscribers --------------------------------------------------------
 
 // ListSubscribers returns all provisioned subscribers.
 func (s *Store) ListSubscribers(ctx context.Context) ([]Subscriber, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.supi, a.enc_permanent_key, a.enc_opc_key, a.amf, a.sqn,
+		SELECT a.supi, a.enc_permanent_key <> '', a.enc_opc_key <> '', a.amf, a.sqn,
 		       COALESCE(m.snssais, '[]'::jsonb),
 		       COALESCE(m.subscribed_ue_ambr_uplink, 0), COALESCE(m.subscribed_ue_ambr_downlink, 0),
 		       COALESCE(m.gpsis, '[]'::jsonb)
@@ -86,7 +118,7 @@ func (s *Store) ListSubscribers(ctx context.Context) ([]Subscriber, error) {
 	for rows.Next() {
 		var sub Subscriber
 		var snssaisJSON, gpsisJSON []byte
-		if err := rows.Scan(&sub.SUPI, &sub.K, &sub.OPc, &sub.AMF, &sub.SQN,
+		if err := rows.Scan(&sub.SUPI, &sub.KSet, &sub.OPcSet, &sub.AMF, &sub.SQN,
 			&snssaisJSON, &sub.AMBRUL, &sub.AMBRDL, &gpsisJSON); err != nil {
 			return nil, err
 		}
@@ -106,14 +138,14 @@ func (s *Store) GetSubscriber(ctx context.Context, supi string) (*Subscriber, er
 	var sub Subscriber
 	var snssaisJSON, gpsisJSON []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT a.supi, a.enc_permanent_key, a.enc_opc_key, a.amf, a.sqn,
+		SELECT a.supi, a.enc_permanent_key <> '', a.enc_opc_key <> '', a.amf, a.sqn,
 		       COALESCE(m.snssais, '[]'::jsonb),
 		       COALESCE(m.subscribed_ue_ambr_uplink, 0), COALESCE(m.subscribed_ue_ambr_downlink, 0),
 		       COALESCE(m.gpsis, '[]'::jsonb)
 		FROM subscription_auth a
 		LEFT JOIN subscription_am m USING (supi)
 		WHERE a.supi = $1`, supi).
-		Scan(&sub.SUPI, &sub.K, &sub.OPc, &sub.AMF, &sub.SQN,
+		Scan(&sub.SUPI, &sub.KSet, &sub.OPcSet, &sub.AMF, &sub.SQN,
 			&snssaisJSON, &sub.AMBRUL, &sub.AMBRDL, &gpsisJSON)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -139,7 +171,16 @@ func (s *Store) GetSubscriber(ctx context.Context, supi string) (*Subscriber, er
 // backwards SQN — it derives KAUSF from its own higher SQN-MS while the
 // network uses the stale one, and the UE then rejects the Security Mode
 // Command with an integrity failure, permanently blocking re-registration.
-func (s *Store) UpsertSubscriber(ctx context.Context, sub Subscriber, preserveSQN bool) error {
+//
+// An empty K or OPc is only allowed with preserveSQN (an update): the stored
+// value is kept, and a SUPI without an authentication row is ErrSubscriberNotFound
+// instead of a new row with empty key material.
+func (s *Store) UpsertSubscriber(ctx context.Context, sub SubscriberWrite, preserveSQN bool) error {
+	keepKeys := sub.K == "" || sub.OPc == ""
+	if keepKeys && !preserveSQN {
+		return errors.New("store: k and opc are required to create a subscriber")
+	}
+
 	snssaisJSON, err := json.Marshal(sub.Slices)
 	if err != nil {
 		return err
@@ -160,23 +201,13 @@ func (s *Store) UpsertSubscriber(ctx context.Context, sub Subscriber, preserveSQ
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	sqnUpdate := `sqn = EXCLUDED.sqn,`
-	if preserveSQN {
-		sqnUpdate = `sqn = subscription_auth.sqn,`
+	if keepKeys {
+		err = updateAuthKeepKeys(ctx, tx, sub)
+	} else {
+		err = upsertAuth(ctx, tx, sub, preserveSQN)
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO subscription_auth
-		    (supi, authentication_method, enc_permanent_key, protection_parameter_id,
-		     sqn, sqn_scheme, amf, algorithm_id, enc_opc_key, enc_topc_key)
-		VALUES ($1,'5G_AKA',$2,'',$3,'NON_TIME_BASED',$4,'milenage',$5,'')
-		ON CONFLICT (supi) DO UPDATE SET
-		    enc_permanent_key = EXCLUDED.enc_permanent_key,
-		    `+sqnUpdate+`
-		    amf               = EXCLUDED.amf,
-		    enc_opc_key       = EXCLUDED.enc_opc_key`,
-		sub.SUPI, sub.K, sub.SQN, sub.AMF, sub.OPc)
 	if err != nil {
-		return fmt.Errorf("store: upsert auth: %w", err)
+		return err
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -193,6 +224,49 @@ func (s *Store) UpsertSubscriber(ctx context.Context, sub Subscriber, preserveSQ
 	}
 
 	return tx.Commit(ctx)
+}
+
+// upsertAuth writes the authentication row with both keys given.
+func upsertAuth(ctx context.Context, tx pgx.Tx, sub SubscriberWrite, preserveSQN bool) error {
+	sqnUpdate := `sqn = EXCLUDED.sqn,`
+	if preserveSQN {
+		sqnUpdate = `sqn = subscription_auth.sqn,`
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO subscription_auth
+		    (supi, authentication_method, enc_permanent_key, protection_parameter_id,
+		     sqn, sqn_scheme, amf, algorithm_id, enc_opc_key, enc_topc_key)
+		VALUES ($1,'5G_AKA',$2,'',$3,'NON_TIME_BASED',$4,'milenage',$5,'')
+		ON CONFLICT (supi) DO UPDATE SET
+		    enc_permanent_key = EXCLUDED.enc_permanent_key,
+		    `+sqnUpdate+`
+		    amf               = EXCLUDED.amf,
+		    enc_opc_key       = EXCLUDED.enc_opc_key`,
+		sub.SUPI, sub.K, sub.SQN, sub.AMF, sub.OPc)
+	if err != nil {
+		return fmt.Errorf("store: upsert auth: %w", err)
+	}
+	return nil
+}
+
+// updateAuthKeepKeys updates an existing authentication row and keeps the stored
+// value of every key that is empty in sub (also the AMF field: an empty one would
+// break 5G-AKA). The SQN is not touched.
+func updateAuthKeepKeys(ctx context.Context, tx pgx.Tx, sub SubscriberWrite) error {
+	tag, err := tx.Exec(ctx, `
+		UPDATE subscription_auth SET
+		    enc_permanent_key = COALESCE(NULLIF($2, ''), enc_permanent_key),
+		    enc_opc_key       = COALESCE(NULLIF($3, ''), enc_opc_key),
+		    amf               = COALESCE(NULLIF($4, ''), amf)
+		WHERE supi = $1`,
+		sub.SUPI, sub.K, sub.OPc, sub.AMF)
+	if err != nil {
+		return fmt.Errorf("store: update auth: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrSubscriberNotFound
+	}
+	return nil
 }
 
 // DeleteSubscriber removes a subscriber and all associated data.

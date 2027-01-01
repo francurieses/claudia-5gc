@@ -138,9 +138,13 @@ type UEContext struct {
 	GUTI *GUTI5G
 	PEI  string // Permanent Equipment Identifier (IMEISV)
 	// GPSI is the UE's public identifier from the Nudm_SDM am-data "gpsis"
-	// (msisdn- form preferred, "" when none). Runtime-only, not persisted.
+	// (msisdn- form preferred, "" when none). Persisted only with AMData (rel19).
 	// Ref: TS 29.503 §6.1.6.2.4
 	GPSI string
+	// AMData is the change-tracked part of am-data, nil under rel17.
+	AMData *AMData
+	// sdm is the SDM refresh / N2 release bookkeeping (amdata.go).
+	sdm sdmState
 
 	// NGAP IDs (TS 38.413 §9.3.3)
 	AMFUENGAPId int64  // assigned by AMF
@@ -175,6 +179,15 @@ type UEContext struct {
 	// none. In-memory only (not persisted); set/cleared by the NGAP layer around
 	// HandleNASMessage. Ref: TS 33.501 §6.8.1.2.1
 	NASOnNewN2Connection bool
+	// NASInitialUEMessage is non-nil only while the NAS message being processed
+	// arrived in an INITIAL UE MESSAGE (both the fresh and the returning path).
+	// In-memory only; set/cleared by the NGAP layer on the UE serial queue.
+	NASInitialUEMessage *InitialUEMessageInfo
+	// OverloadBackoff is the T3346 value sent in a protected congestion reject
+	// while the context was kept: the next CM-IDLE mobile reachable period lasts
+	// at least this long. Zero = none. In-memory only, guarded by mu.
+	// Ref: TS 24.501 §5.3.7; TS 23.501 §5.19.7.2
+	OverloadBackoff time.Duration `json:"-"`
 
 	// 5GMM state machine
 	State GMM5State
@@ -191,6 +204,9 @@ type UEContext struct {
 	// secureExchange: the secure exchange of NAS messages is established for the
 	// current N1 signalling connection (secctx.go). In-memory only, never persisted.
 	secureExchange bool
+	// reattachUnproven: the current N1 connection was opened by an INITIAL UE MESSAGE
+	// and no uplink message on it passed the integrity check yet (secctx.go).
+	reattachUnproven bool
 	// UE security capabilities (reported in Registration Request)
 	UESecCapEA [8]bool // EA0..EA7
 	UESecCapIA [8]bool // IA0..IA7
@@ -263,6 +279,15 @@ type UEContext struct {
 	// §5.5.1.3.4) and for the rel19 de-registration decision of TS 24.501 §4.6.2.4
 	// c) / TS 23.502 §4.2.9.2 step 19b. Not persisted. Set at registration.
 	DefaultNSSAI []SNSSAISubscribed
+	// ConfigUpdate is the pending subscription-driven configuration update
+	// (rel19 only, nil = none). See configupdate.go.
+	ConfigUpdate *ConfigUpdate
+	// ucuT is the T3555 supervision; n2Released runs at the next N2 release;
+	// otherCUCAcks counts acknowledged CUCs of other procedures still awaited.
+	ucuT         RetxTimer
+	n2Released   func()
+	otherCUCAcks int
+
 	// NotAvailableNSSAI holds the requested S-NSSAIs that were rejected as "not
 	// available in the current PLMN or SNPN" (wire cause 0) although the registration was
 	// accepted through the default S-NSSAI fallback (TS 24.501 §5.5.1.2.4). They
@@ -342,6 +367,9 @@ type UEContext struct {
 	// Timestamps
 	RegistrationTime time.Time
 	LastActivity     time.Time
+
+	// uePolicy is the in-memory UE policy delivery state (uepolicy.go).
+	uePolicy uePolicyState
 
 	// Policy state (N15 interface, Npcf_UEPolicyControl)
 	// PolicyAssociationID is the PCF UE policy association identifier (URSP, npcf-ue-policy-control).
@@ -775,6 +803,10 @@ type PDUSession struct {
 	// therefore the persisted context_json, is unchanged; after a restart the
 	// set is simply empty again.
 	Features features.Set `json:"-"`
+	// NotifyID is the last segment of the smContextStatusUri sent in
+	// CreateSMContext; an SMContextStatusNotify is accepted only for this
+	// value. Empty (and omitted) under rel17. Ref: TS 29.502 §5.2.2.5.1.
+	NotifyID string `json:"notify_id,omitempty"`
 }
 
 // nccModulus is the Next Hop Chaining Count range: NCC is a 3-bit counter
@@ -932,6 +964,13 @@ func (u *UEContext) ArmedDurations() (mobileReachable, implicitDetach time.Durat
 	return u.MobileReachableDur, u.ImplicitDetachDur
 }
 
+// InitialUEMessageInfo describes the INITIAL UE MESSAGE that carried the NAS
+// message being processed. Ref: TS 38.413 §9.2.5.1
+type InitialUEMessageInfo struct {
+	// RRCCause is the RRC Establishment Cause (TS 38.413 §9.3.1.111); nil = absent.
+	RRCCause *int64
+}
+
 // Lock/Unlock expose the mutex for procedures that need to hold state across steps.
 func (u *UEContext) Lock()   { u.mu.Lock() }
 func (u *UEContext) Unlock() { u.mu.Unlock() }
@@ -1028,12 +1067,25 @@ type Manager struct {
 	// configured (tests, dev without a stack), in which case the startup
 	// release is skipped. Injected rather than importing an SBI client here:
 	// the context package must not depend on the SBI layer.
-	// Ref: TS 23.007 §16, TS 29.502 §5.2.2.3.3.
+	// Ref: TS 23.007 §16, TS 29.502 §5.2.2.4.
 	releaseSMContext func(ctx context.Context, smContextRef string) error
 
 	// panicReleaser releases a UE after a recovered serial-queue panic
 	// (panic.go). Guarded by mu; set via SetPanicReleaser.
 	panicReleaser PanicReleaser
+
+	// removeHook is called by Remove for every removed context. Guarded by mu;
+	// set via SetRemoveHook.
+	removeHook func(ue *UEContext)
+}
+
+// SetRemoveHook installs the callback Remove runs for every removed UE context (the
+// NGAP server aborts its pending N2 handover there). It is called with no Manager and
+// no UE lock held, on the caller's goroutine; it must not wait on the UE's serial queue.
+func (m *Manager) SetRemoveHook(fn func(ue *UEContext)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removeHook = fn
 }
 
 // SetSMContextReleaser installs the callback LoadFromStore uses to release the
@@ -1119,10 +1171,10 @@ func (m *Manager) LoadFromStore(ctx context.Context) error {
 //
 // Best-effort by design: a failure here must not stop the AMF from starting
 // (the SMF may still be booting, or a session may already be gone), so every
-// error is logged and the purge proceeds. Deleting an unknown smContextRef is
-// harmless — the SMF answers 204 and logs "session not found".
+// error is logged and the purge proceeds. Releasing an unknown smContextRef is
+// harmless: the injected releaser treats it as already released.
 //
-// Ref: TS 23.007 §16, TS 23.502 §4.3.4, TS 29.502 §5.2.2.3.3.
+// Ref: TS 23.007 §16, TS 23.502 §4.3.4, TS 29.502 §5.2.2.4.
 func (m *Manager) releaseStaleSMContexts(ctx context.Context) {
 	if m.releaseSMContext == nil {
 		return // no SMF client wired (tests, dev without a stack)
@@ -1147,7 +1199,7 @@ func (m *Manager) releaseStaleSMContexts(ctx context.Context) {
 					"pdu_session_id", sess.PDUSessionID,
 					"smContextRef", sess.SMFInstanceID,
 					"error", err,
-					"spec_ref", "TS 29.502 §5.2.2.3.3",
+					"spec_ref", "TS 29.502 §5.2.2.4",
 				)
 				continue
 			}
@@ -1447,7 +1499,9 @@ func (m *Manager) Remove(ctx context.Context, ue *UEContext) {
 	ue.StopNSSAATimer()
 	ue.StopDeregTimer()
 	ue.StopRegTimer() // T3550 / T3560 / T3570 die with the context
+	ue.StopUCUTimer()
 	ue.ClearAllPendingSMReleases()
+	ue.dropUEPolicy() // one failure notification for a stored UE policy container
 
 	m.mu.Lock()
 	delete(m.uesByNGAPId, ue.AMFUENGAPId)
@@ -1466,7 +1520,11 @@ func (m *Manager) Remove(ctx context.Context, ue *UEContext) {
 		ue.prevTMSI, ue.hasPrevTMSI = 0, false
 	}
 	rr := m.roamingRouter
+	hook := m.removeHook
 	m.mu.Unlock()
+	if hook != nil {
+		hook(ue)
+	}
 	if ownsSUPI {
 		rr.Forget(ue.SUPI) // the UE's last home call is done (nil-safe)
 	}
@@ -1576,9 +1634,57 @@ func ueContextToRecord(ue *UEContext) *store.UERecord {
 			PDUSessionType: ps.PDUSessionType,
 			QFIs:           ps.QFIs,
 			N2SmTransfer:   ps.N2SmTransfer,
+			NotifyID:       ps.NotifyID,
 		})
 	}
+	if ue.AMData != nil {
+		rec.AMData = amDataRecord(ue)
+	}
 	return rec
+}
+
+// amDataRecord serialises the change-tracked am-data (rel19 only).
+func amDataRecord(ue *UEContext) *store.AMDataRecord {
+	toRec := func(in []SNSSAISubscribed) []store.SNSSAIRecord {
+		var out []store.SNSSAIRecord
+		for _, s := range in {
+			out = append(out, store.SNSSAIRecord{SST: s.SST, SD: s.SD, DNN: s.DNN, SubjectToNSSAA: s.SubjectToNSSAA})
+		}
+		return out
+	}
+	return &store.AMDataRecord{
+		GPSI:                        ue.GPSI,
+		SubscribedNSSAI:             toRec(ue.SubscribedNSSAI),
+		DefaultNSSAI:                toRec(ue.DefaultNSSAI),
+		RATRestrictions:             ue.AMData.RATRestrictions,
+		PrimaryRATRestrictions:      ue.AMData.PrimaryRATRestrictions,
+		AllowedRATs:                 ue.AMData.AllowedRATs,
+		CoreNetworkTypeRestrictions: ue.AMData.CoreNetworkTypeRestrictions,
+		ConfigUpdate:                configUpdateRecord(ue.ConfigUpdate),
+		Stale:                       ue.AMDataStale(),
+	}
+}
+
+// restoreAMData is the inverse of amDataRecord.
+func restoreAMData(ue *UEContext, rec *store.AMDataRecord) {
+	fromRec := func(in []store.SNSSAIRecord) []SNSSAISubscribed {
+		var out []SNSSAISubscribed
+		for _, s := range in {
+			out = append(out, SNSSAISubscribed{SST: s.SST, SD: s.SD, DNN: s.DNN, SubjectToNSSAA: s.SubjectToNSSAA})
+		}
+		return out
+	}
+	ue.GPSI = rec.GPSI
+	ue.SetAMDataStale(rec.Stale)
+	ue.ConfigUpdate = restoreConfigUpdate(rec.ConfigUpdate)
+	ue.SubscribedNSSAI = fromRec(rec.SubscribedNSSAI)
+	ue.DefaultNSSAI = fromRec(rec.DefaultNSSAI)
+	ue.AMData = &AMData{
+		RATRestrictions:             rec.RATRestrictions,
+		PrimaryRATRestrictions:      rec.PrimaryRATRestrictions,
+		AllowedRATs:                 rec.AllowedRATs,
+		CoreNetworkTypeRestrictions: rec.CoreNetworkTypeRestrictions,
+	}
 }
 
 // recordToUEContext reconstructs an in-memory UEContext from a stored UERecord.
@@ -1607,6 +1713,9 @@ func recordToUEContext(rec *store.UERecord) *UEContext {
 	}
 	ue.SubscribedAMBR.UL = rec.SubscribedAMBRUL
 	ue.SubscribedAMBR.DL = rec.SubscribedAMBRDL
+	if rec.AMData != nil {
+		restoreAMData(ue, rec.AMData)
+	}
 	if rec.GUTI != nil {
 		ue.GUTI = &GUTI5G{
 			MCC:         rec.GUTI.MCC,
@@ -1633,6 +1742,7 @@ func recordToUEContext(rec *store.UERecord) *UEContext {
 			PDUSessionType: ps.PDUSessionType,
 			QFIs:           ps.QFIs,
 			N2SmTransfer:   ps.N2SmTransfer,
+			NotifyID:       ps.NotifyID,
 		}
 	}
 	return ue

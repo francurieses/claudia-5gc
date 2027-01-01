@@ -296,6 +296,25 @@ var (
 		Help: "Total NAS DL/UL NAS Transport messages carrying an opaque LPP container, by direction (UL/DL).",
 	}, []string{"direction"})
 
+	// --- AMF overload control ---
+
+	// AMFOverloadActive is 1 while the AMF is overloaded, else 0 (also when
+	// overload control is off). No labels.
+	// Ref: TS 23.501 §5.19.5.
+	AMFOverloadActive = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "fivegc_amf_overload_active",
+		Help: "1 while the AMF is overloaded, else 0 (TS 23.501 §5.19.5).",
+	})
+
+	// AMFOverloadRejectsTotal counts REGISTRATION REJECT #22 messages due to AMF
+	// overload, also counted as result=REJECT in ProcedureTotal.
+	// Label: procedure (InitialRegistration|MobilityRegistrationUpdate|PeriodicRegistrationUpdate).
+	// Ref: TS 24.501 §5.3.9.
+	AMFOverloadRejectsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "fivegc_amf_overload_rejects_total",
+		Help: "Total registration requests rejected due to AMF overload, by procedure (TS 24.501 §5.3.9).",
+	}, []string{"procedure"})
+
 	// --- SMF Secondary Authentication / DN-AAA (SMF-003) ---
 
 	// SMFSecondaryAuthPending is the number of secondary authentication EAP
@@ -309,6 +328,17 @@ var (
 	SMFSecondaryAuthPending = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "fivegc_smf_secondary_auth_pending",
 		Help: "Number of secondary authentication (DN-AAA EAP) exchanges currently in flight at the SMF (TS 23.502 §4.3.2.3).",
+	})
+
+	// --- SMF PFCP node-level recovery (SMF-014) ---
+
+	// SMFPDUSessionsHeld is the number of PDU sessions held RELEASING because
+	// there is no PFCP association with the UPF; their AMF release waits for
+	// re-association. Non-zero for long means a long UPF outage.
+	// Ref: TS 23.527 §4.3.3.
+	SMFPDUSessionsHeld = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "fivegc_smf_pdu_sessions_held",
+		Help: "PDU sessions held RELEASING awaiting PFCP re-association with the UPF (TS 23.527 §4.3.3).",
 	})
 )
 

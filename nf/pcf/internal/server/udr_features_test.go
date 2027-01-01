@@ -19,11 +19,13 @@ import (
 
 const udrTestSUPI = "imsi-001010000000001"
 
-// Golden request lines captured from the pre-change HEAD (git worktree) with
-// the same fixtures: the legacy bytes a rel17 PCF must keep sending.
+// Golden request lines of a rel17 PCF. Query and body bytes were captured from
+// the pre-change HEAD. The URIs changed deliberately to policy-data/ues/{ueId}:
+// the path is identical in the Rel-17 YAML, so this is a conformance fix, not a
+// release-gated feature.
 const (
-	goldenUEPolicyURI = "/nudr-dr/v2/policy-data/imsi-001010000000001/ue-policy-set"
-	goldenSMDataURI   = "/nudr-dr/v2/policy-data/imsi-001010000000001/sm-data"
+	goldenUEPolicyURI = "/nudr-dr/v2/policy-data/ues/imsi-001010000000001/ue-policy-set"
+	goldenSMDataURI   = "/nudr-dr/v2/policy-data/ues/imsi-001010000000001/sm-data"
 	goldenPutSMBody   = `{"supi":"imsi-001010000000001","smPolicySnssaiData":{"1":{"snssai":{"sst":1},"smPolicyDnnData":{"internet":{"dnn":"internet","5qi":9,"arpPriorityLevel":8,"ambrUplink":"100 Mbps","ambrDownlink":"200 Mbps"}}}}}`
 )
 

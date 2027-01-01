@@ -73,6 +73,9 @@ var mandatoryRejectIEs = map[[2]int][]int64{
 		ngapType.ProtocolIEIDTargetID, ngapType.ProtocolIEIDPDUSessionResourceListHORqd,
 		ngapType.ProtocolIEIDSourceToTargetTransparentContainer,
 	},
+	{1, int(ProcHandoverResourceAllocation)}: { // HANDOVER REQUEST ACKNOWLEDGE, §9.2.3.5
+		ngapType.ProtocolIEIDTargetToSourceTransparentContainer,
+	},
 }
 
 // hasResponseMessage reports whether the AMF answers the initiating message of this
@@ -474,6 +477,10 @@ func (s *Server) rejectAbstractSyntax(ctx context.Context, gnb *GNBContext, msg 
 			"direction", "IN", "procedure_code", msg.ProcedureCode, "message_type", fmt.Sprintf("outcome-%d", msg.Type),
 			"ie_id", items[0].id, "result", "FAILURE", "gnb_addr", gnb.remoteAddrString(), "spec_ref", spec)
 		metrics.ProcedureTotal.WithLabelValues("AMF", procErrorIndication, "FAILURE").Inc()
+		if msg.ProcedureCode == ProcHandoverResourceAllocation {
+			// The preparation is unsuccessfully terminated: local error handling.
+			s.n2TargetAnswerTerminated(gnb, msg)
+		}
 		return
 	}
 

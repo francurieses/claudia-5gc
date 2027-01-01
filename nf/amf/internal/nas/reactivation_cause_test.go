@@ -27,10 +27,10 @@ func TestReactivationErrorCause_Mapping(t *testing.T) {
 		err  error
 		want uint8
 	}{
-		{"non LADN service area", &fakeSMFErr{"UE_IN_NON_LADN_SERVICE_AREA"}, 43},
+		{"non LADN service area", &fakeSMFErr{"OUT_OF_LADN_SERVICE_AREA"}, 43},
 		{"prioritized services only", &fakeSMFErr{"PRIORITIZED_SERVICES_ONLY"}, 28},
-		{"NSAC", &fakeSMFErr{"S-NSSAI_UNAVAILABLE_DUE_TO_NSAC"}, 69},
-		{"wrapped typed", fmt.Errorf("amf: x: %w", &fakeSMFErr{"UE_IN_NON_LADN_SERVICE_AREA"}), 43},
+		{"NSAC", &fakeSMFErr{"S_NSSAI_UNAVAILABLE_DUE_TO_NSAC"}, 69},
+		{"wrapped typed", fmt.Errorf("amf: x: %w", &fakeSMFErr{"OUT_OF_LADN_SERVICE_AREA"}), 43},
 		{"UPF not responding", &fakeSMFErr{"UPF_NOT_RESPONDING"}, 92},
 		{"empty cause", &fakeSMFErr{""}, 92},
 		{"transport error", errors.New("dial tcp: refused"), 92},
@@ -59,7 +59,7 @@ func (c *causeSender) ActivateSMContext(_ context.Context, ref string) ([]byte, 
 
 func TestActivatePDUSessions_FailureCauses(t *testing.T) {
 	s := &causeSender{errs: map[string]error{
-		"ref-2": &fakeSMFErr{"UE_IN_NON_LADN_SERVICE_AREA"},
+		"ref-2": &fakeSMFErr{"OUT_OF_LADN_SERVICE_AREA"},
 		"ref-3": errors.New("boom"),
 	}}
 	h := &Handler{sender: s}

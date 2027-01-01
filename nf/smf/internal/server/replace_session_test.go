@@ -28,7 +28,7 @@ func TestReleaseStaleSessions_SameSUPIAndPSI(t *testing.T) {
 	s.sessions["supi2"] = &Session{SUPI: "imsi-2", PDUSessionID: 1, DNN: "internet", UEIP: other, N4Stale: true}
 	s.sessionMu.Unlock()
 
-	s.releaseStaleSessions(t.Context(), s.logger, "imsi-1", 1)
+	s.releaseStaleSessions(t.Context(), s.logger, "imsi-1", 1, "", "")
 
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()

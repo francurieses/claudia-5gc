@@ -16,11 +16,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -61,16 +63,30 @@ type Server struct {
 	cat     *features.Catalog
 }
 
-func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+// loadTLSConfig builds the SBI server TLS configuration: mutual TLS (SBA is
+// always mTLS) - every client must present a certificate signed by caFile
+// (sbi.tls.ca_file). NextProtos is set here, before http2.ConfigureServer runs
+// in Start (ALPN invariant). Ref: TS 33.501 §13.1, TS 29.500 §5.1, §6.7.2.
+func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("cert/key not configured")
+		return nil, errors.New("udr: server: cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("udr: server: load TLS cert: %w", err)
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("udr: server: load CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("udr: server: load CA: no PEM certificate in %q", caFile)
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
 		KeyLogWriter: sbi.OpenKeyLogWriter(),
@@ -109,26 +125,9 @@ func New(addr string, tlsCfg TLSConfig, st store.Store, logger *slog.Logger) (*S
 	mux.HandleFunc("PUT /nudr-dr/v2/subscription-data/{supi}/context-data/amf-3gpp-access",
 		s.handlePutAMFContext)
 
-	// Policy subscription data — URSP rules (TS 29.525 / TS 24.526)
-	// Ref: TS 29.504 §5.2.4 (policy data)
-	mux.HandleFunc("GET /nudr-dr/v2/policy-data/{supi}/ue-policy-set",
-		s.handleGetUEPolicySet)
-	mux.HandleFunc("PUT /nudr-dr/v2/policy-data/{supi}/ue-policy-set",
-		s.handlePutUEPolicySet)
-	mux.HandleFunc("PATCH /nudr-dr/v2/policy-data/{supi}/ue-policy-set",
-		s.handlePatchUEPolicySet)
-	mux.HandleFunc("DELETE /nudr-dr/v2/policy-data/{supi}/ue-policy-set",
-		s.handleDeleteUEPolicySet)
-	mux.HandleFunc("GET /nudr-dr/v2/policy-data/default-policies",
-		s.handleListDefaultPolicies)
-
-	// SM policy data — per-S-NSSAI/per-DNN authorized QoS (TS 29.519 §5.6.2.4)
-	mux.HandleFunc("GET /nudr-dr/v2/policy-data/{supi}/sm-data",
-		s.handleGetSmPolicyData)
-	mux.HandleFunc("PUT /nudr-dr/v2/policy-data/{supi}/sm-data",
-		s.handlePutSmPolicyData)
-	mux.HandleFunc("PATCH /nudr-dr/v2/policy-data/{supi}/sm-data",
-		s.handlePatchSmPolicyData)
+	// Policy data: UEPolicySet (URSP rules, TS 29.519 §5.2.4) and
+	// SessionManagementPolicyData (per-S-NSSAI/per-DNN QoS, TS 29.519 §5.2.5).
+	s.registerPolicyData(mux)
 
 	// Internal provisioning API (not 3GPP). The management portal provisions
 	// slices by writing subscription_am directly; this lets it ask the UDR to
@@ -143,9 +142,10 @@ func New(addr string, tlsCfg TLSConfig, st store.Store, logger *slog.Logger) (*S
 
 	// Load TLS config
 	var tlsConfig *tls.Config
-	if tlsCfg.CertFile != "" && tlsCfg.KeyFile != "" {
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" {
 		var err error
-		tlsConfig, err = loadTLSConfig(tlsCfg.CertFile, tlsCfg.KeyFile)
+		tlsConfig, err = loadTLSConfig(tlsCfg.CertFile, tlsCfg.KeyFile, tlsCfg.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("load TLS config: %w", err)
 		}
@@ -354,9 +354,9 @@ func (s *Server) handlePutAMFContext(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// ---- Policy data handlers (TS 29.504 §5.2.4) ----------------------------
+// ---- Policy data handlers (TS 29.519 §5.2.4, §5.2.5) ---------------------
 
-// GET /nudr-dr/v2/policy-data/{supi}/ue-policy-set
+// GET /nudr-dr/v2/policy-data/ues/{ueId}/ue-policy-set (TS 29.519 §5.2.4.3.3)
 func (s *Server) handleGetUEPolicySet(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "GetUEPolicySet", supi)
@@ -372,19 +372,24 @@ func (s *Server) handleGetUEPolicySet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sub == nil {
-		s.problem(w, http.StatusNotFound, "RESOURCE_URI_STRUCTURE_NOT_FOUND",
-			"no policy subscription for "+supi)
+		// TS 29.504 Table 6.1.6-2. The deprecated alias keeps the cause it
+		// always answered, so that old consumers see identical bytes.
+		cause := "DATA_NOT_FOUND"
+		if !isCanonicalPolicyRoute(r) {
+			cause = "RESOURCE_URI_STRUCTURE_NOT_FOUND"
+		}
+		s.problem(w, http.StatusNotFound, cause, "no policy subscription for "+supi)
 		return
 	}
 	s.logOK(w, r, neg)
-	log.Info("UE policy set returned", "direction", "OUT", "rule_count", len(sub.Rules))
+	log.Info("UE policy set returned", "direction", "OUT", "path", r.URL.Path, "rule_count", len(sub.Rules))
 	w.Header().Set("Content-Type", "application/json")
 	// UePolicySet.suppFeat (TS 29.519 §5.4.2.4): the negotiated set, absent
 	// under rel17 when the request had none (decision D1).
 	_ = json.NewEncoder(w).Encode(uePolicySetResponse{PolicySubscription: sub, SuppFeat: neg.answer})
 }
 
-// PUT /nudr-dr/v2/policy-data/{supi}/ue-policy-set
+// PUT /nudr-dr/v2/policy-data/ues/{ueId}/ue-policy-set (TS 29.519 §5.2.4.3.1)
 func (s *Server) handlePutUEPolicySet(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "PutUEPolicySet", supi)
@@ -416,7 +421,8 @@ func (s *Server) handlePutUEPolicySet(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// DELETE /nudr-dr/v2/policy-data/{supi}/ue-policy-set
+// DELETE /nudr-dr/v2/policy-data/{supi}/ue-policy-set — deprecated path only,
+// the operation is not in TS29519_Policy_Data.yaml.
 func (s *Server) handleDeleteUEPolicySet(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "DeleteUEPolicySet", supi)
@@ -430,8 +436,8 @@ func (s *Server) handleDeleteUEPolicySet(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// PATCH /nudr-dr/v2/policy-data/{supi}/ue-policy-set — partial update of the
-// UE policy set (e.g. precedence or rules). Ref: TS 29.504 §5.2.13.
+// PATCH /nudr-dr/v2/policy-data/ues/{ueId}/ue-policy-set — partial update of the
+// UE policy set (e.g. precedence or rules). Ref: TS 29.519 §5.2.4.3.2.
 func (s *Server) handlePatchUEPolicySet(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "PatchUEPolicySet", supi)
@@ -472,7 +478,8 @@ func (s *Server) handlePatchUEPolicySet(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// GET /nudr-dr/v2/policy-data/{supi}/sm-data — SM policy data (TS 29.519 §5.6.2.4)
+// GET /nudr-dr/v2/policy-data/ues/{ueId}/sm-data — SM policy data
+// (TS 29.519 §5.2.5.3.1)
 func (s *Server) handleGetSmPolicyData(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "GetSmPolicyData", supi)
@@ -492,14 +499,15 @@ func (s *Server) handleGetSmPolicyData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logOK(w, r, neg)
-	log.Info("SM policy data returned", "direction", "OUT", "slice_count", len(data.SmPolicySnssaiData))
+	log.Info("SM policy data returned", "direction", "OUT", "path", r.URL.Path, "slice_count", len(data.SmPolicySnssaiData))
 	w.Header().Set("Content-Type", "application/json")
 	// SmPolicyData.suppFeat (TS 29.519 §5.4.2.5): the negotiated set, absent
 	// under rel17 when the request had none (decision D1).
 	_ = json.NewEncoder(w).Encode(smPolicyDataResponse{SmPolicyData: data, SuppFeat: neg.answer})
 }
 
-// PUT /nudr-dr/v2/policy-data/{supi}/sm-data — replace SM policy data
+// PUT /nudr-dr/v2/policy-data/ues/{ueId}/sm-data — replace SM policy data (local
+// extension, not in TS 29.519)
 func (s *Server) handlePutSmPolicyData(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "PutSmPolicyData", supi)
@@ -519,7 +527,8 @@ func (s *Server) handlePutSmPolicyData(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// PATCH /nudr-dr/v2/policy-data/{supi}/sm-data — merge SM policy data per S-NSSAI key
+// PATCH /nudr-dr/v2/policy-data/ues/{ueId}/sm-data — merge SM policy data per
+// S-NSSAI key (TS 29.519 §5.2.5.3.2)
 func (s *Server) handlePatchSmPolicyData(w http.ResponseWriter, r *http.Request) {
 	supi := r.PathValue("supi")
 	log := s.procedureLog(r, "PatchSmPolicyData", supi)

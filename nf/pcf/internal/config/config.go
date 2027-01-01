@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -43,6 +44,12 @@ type URSPRouteDescriptorConfig struct {
 	PDUSessionType *uint8  `yaml:"pdu_session_type,omitempty"`
 }
 
+// URSPPortRangeConfig is an inclusive remote port range of a traffic descriptor.
+type URSPPortRangeConfig struct {
+	Low  uint16 `yaml:"low"`
+	High uint16 `yaml:"high"`
+}
+
 // URSPRuleConfig is a single URSP rule in the PCF default policy config.
 type URSPRuleConfig struct {
 	Precedence        uint8 `yaml:"precedence"`
@@ -52,8 +59,47 @@ type URSPRuleConfig struct {
 		FQDNs       []string `yaml:"fqdns,omitempty"`
 		IPv4Addrs   []string `yaml:"ipv4_addrs,omitempty"`
 		ProtocolIDs []uint8  `yaml:"protocol_ids,omitempty"`
+
+		PortRanges       []URSPPortRangeConfig `yaml:"port_ranges,omitempty"`
+		ConnCapabilities []uint8               `yaml:"conn_capabilities,omitempty"`
 	} `yaml:"traffic_descriptor"`
 	RouteDescriptors []URSPRouteDescriptorConfig `yaml:"route_descriptors"`
+}
+
+// UE policy delivery defaults (ue_policy_delivery section).
+const (
+	// DefaultT3501 is the PCF supervision timer of MANAGE UE POLICY COMMAND.
+	// Its value is network dependent (TS 24.501 §D.2.1.2, Table D.7.1) and must
+	// stay longer than the AMF paging guard (30 s).
+	DefaultT3501 = 35 * time.Second
+	// DefaultUEPolicyRetryLimit bounds the retries of a failed Namf request
+	// (subscribe or transfer). Ref: TS 29.525 §4.2.2.2.1.0.
+	DefaultUEPolicyRetryLimit = 3
+	// DefaultUEPolicyRetryBackoff is the minimum wait before a retry; a longer
+	// errInfo.retryAfter wins. Ref: TS 29.518 §5.2.2.3.1.2.
+	DefaultUEPolicyRetryBackoff = 2 * time.Second
+	// DefaultUEPolicyBusyRetryBudget is how long a transfer rejected because
+	// the AMF is busy with the UE (409 TEMPORARY_REJECT_REGISTRATION_ONGOING,
+	// TEMPORARY_REJECT_HANDOVER_ONGOING, HIGHER_PRIORITY_REQUEST_ONGOING) is
+	// repeated. It outlasts a Registration whose Accept is repeated on T3550
+	// (TS 24.501 §5.5.1.2.8, 6 s per attempt). Ref: TS 29.518 §5.2.2.3.1.2.
+	DefaultUEPolicyBusyRetryBudget = 60 * time.Second
+	// DefaultMaxUEPolicySize is the largest MANAGE UE POLICY COMMAND, in
+	// octets, the PCF sends: NAS messages must fit the NG-RAN PDCP limit.
+	// Ref: TS 29.525 §4.2.2.2.1.0; TS 23.502 §4.2.4.3 NOTE 1.
+	DefaultMaxUEPolicySize = 8188
+)
+
+// UEPolicyDeliveryConfig configures the push of the UE policy through the AMF.
+// Zero values select the defaults above. Ref: TS 24.501 Annex D.
+type UEPolicyDeliveryConfig struct {
+	T3501        time.Duration `yaml:"t3501"`
+	RetryLimit   int           `yaml:"retry_limit"`
+	RetryBackoff time.Duration `yaml:"retry_backoff"`
+	// BusyRetryBudget bounds by time the retries of a busy AMF.
+	BusyRetryBudget time.Duration `yaml:"busy_retry_budget"`
+	// MaxPolicySize is the size limit of the UE policy container in octets.
+	MaxPolicySize int `yaml:"max_policy_size"`
 }
 
 type Config struct {
@@ -89,6 +135,9 @@ type Config struct {
 	DefaultURSP     struct {
 		Rules []URSPRuleConfig `yaml:"rules"`
 	} `yaml:"default_ursp"`
+
+	// UEPolicyDelivery tunes the Namf push of the UE policy (TS 23.502 §4.2.4.3).
+	UEPolicyDelivery UEPolicyDeliveryConfig `yaml:"ue_policy_delivery"`
 
 	// Release selects the release profile (rel17 default, rel19) that gates
 	// supportedFeatures wire behaviour; NF_RELEASE_PROFILE overrides.

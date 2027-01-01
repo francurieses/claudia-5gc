@@ -96,6 +96,7 @@ type vsmfCreateIn struct {
 	corrID     string
 	negotiated features.Set
 	sfAnswer   string
+	statusURI  string // validated smContextStatusUri, "" if absent
 }
 
 // vsmfFailure is a failed home-routed establishment: what to tell the AMF and the UE.
@@ -330,6 +331,7 @@ func (s *Server) handleVSMFCreateSMContext(w http.ResponseWriter, r *http.Reques
 		ULTEID: s.nextTEID.Add(1), SEID: s.nextSEID.Add(1), SliceID: in.slice,
 		State: "ESTABLISHING", CreatedAt: time.Now(), Features: in.negotiated,
 		PDUSessionType: nas.PDUSessionTypeIPv4, QoSSource: "H-SMF",
+		SMContextStatusURI: in.statusURI,
 		HR: &HRSession{
 			Role: HRRoleVSMF, HSmfURI: in.hSmfURI, HplmnSnssai: hplmn,
 			ChargingID: strconv.FormatUint(uint64(chargingID), 10), N9DLTEID: n9DLTEID,
@@ -338,22 +340,28 @@ func (s *Server) handleVSMFCreateSMContext(w http.ResponseWriter, r *http.Reques
 	if in.pduReq != nil {
 		sess.Capability5GSM = in.pduReq.Capability5GSM
 	}
-	s.sessionMu.Lock()
-	s.sessions[ref] = sess
-	s.sessionMu.Unlock()
-	metrics.PDUSessionsActive.WithLabelValues("SMF", dnnNI).Inc()
-
 	// abort undoes the local state; n4Up = the V-UPF session exists, n16Ref != "" = the H-SMF session exists.
 	abort := func(f *vsmfFailure, n4Up bool, n16Ref string) {
 		if n16Ref != "" {
 			s.vsmfN16Release(ctx, base, n16Ref, "", false)
 		}
 		s.releaseSessionLocal(ctx, ref, sess, false)
-		if n4Up {
+		if n4Up && !s.skipN4ForReleasing(sess, "HomeRoutedSessionDeletion") {
 			_ = s.vsmfDeleteN4(ctx, base, sess) // already logged WARN; the rejection is what the AMF needs
 		}
 		reject(f)
 	}
+
+	// The association may have been lost since the gate: wait again (nothing
+	// but identifiers is allocated here). Ref: TS 29.244 §6.2.6.2.1.
+	for !s.storeSessionIfAssociated(ref, sess) {
+		if !s.waitAssociation(ctx) {
+			abort(&vsmfFailure{status: http.StatusInternalServerError, cause: causeSystemFailure, result: "FAILURE",
+				cause5GSM: n1smCauseInsufficientResources, detail: "no PFCP association with the UPF"}, false, "")
+			return
+		}
+	}
+	metrics.PDUSessionsActive.WithLabelValues("SMF", dnnNI).Inc()
 
 	// Step 3b-3c: N4 Establishment with the V-UPF (UL PDR on N3, DL PDR on the N9 F-TEID).
 	if err := s.vsmfEstablishN4(ctx, base, sess); err != nil {
@@ -437,6 +445,13 @@ func (s *Server) handleVSMFCreateSMContext(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.sessionMu.Lock()
+	if sess.State == sessionStateReleasing {
+		// Held (UPF failure/restart) while being established: never overwrite it.
+		s.sessionMu.Unlock()
+		abort(&vsmfFailure{status: http.StatusInternalServerError, cause: causeSystemFailure, result: "FAILURE",
+			cause5GSM: n1smCauseInsufficientResources, detail: "V-UPF lost during establishment"}, true, href)
+		return
+	}
 	sess.State = "ACTIVE"
 	fiveQI := sess.FiveQI
 	s.sessionMu.Unlock()
@@ -986,6 +1001,9 @@ func splitN1SmInfoToUe(b []byte) (epco, unknown []byte) {
 // returns an error; the caller does not send a Deletion (nothing was installed).
 // Ref: TS 23.502 §4.3.2.2.2 step 3b-3c; TS 29.244 §7.5.2, §7.5.3.
 func (s *Server) vsmfEstablishN4(ctx context.Context, log *slog.Logger, sess *Session) error {
+	if s.skipN4ForReleasing(sess, "HomeRoutedSessionEstablishment") {
+		return errSessionReleasing
+	}
 	req, err := s.buildVSMFEstablishmentRequest(sess, s.nextPFCPSeq())
 	if err != nil {
 		return err
@@ -1285,7 +1303,8 @@ func (s *Server) vsmfReleaseHomeLegs(ctx context.Context, sess *Session, n4Stale
 	result := "OK"
 	s.sessionMu.Lock()
 	hRef := sess.HR.HSmfPduSessionRef
-	needN16 := hRef != "" && !sess.HR.HomeN16Done
+	skipN16 := sess.HR.SkipN16Release
+	needN16 := hRef != "" && !sess.HR.HomeN16Done && !skipN16
 	needN4 := !n4Stale && !sess.HR.VUPFDeleted
 	afterUnknown := sess.HR.N16UpdateUnknown
 	s.sessionMu.Unlock()
@@ -1330,7 +1349,7 @@ func (s *Server) vsmfReleaseHomeLegs(ctx context.Context, sess *Session, n4Stale
 		lvl = slog.LevelWarn // H-SMF release or V-UPF deletion failed; the local state is freed regardless
 	}
 	log.Log(ctx, lvl, "home-routed PDU session released (V-SMF)", "interface", "Nsmf", "direction", "OUT", "result", result,
-		"seid", sess.SEID, "spec_ref", "TS 23.502 §4.3.4.3 steps 4-6")
+		"seid", sess.SEID, "n16_skipped", skipN16, "spec_ref", "TS 23.502 §4.3.4.3 steps 4-6")
 	return res
 }
 
@@ -1521,7 +1540,7 @@ func (s *Server) handleVSMFUEReleaseRequest(w http.ResponseWriter, r *http.Reque
 		sess.HR.UEReleaseInProgress = true
 	}
 	hRef := sess.HR.HSmfPduSessionRef
-	n4Stale := sess.N4Stale
+	n4Stale := sess.N4Stale || sess.n4Held
 	s.sessionMu.Unlock()
 
 	deferred := false

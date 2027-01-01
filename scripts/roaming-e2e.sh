@@ -19,7 +19,24 @@
 #      V-SMF -> H-SMF Nsmf_PDUSession_Update UE_REQ_PDU_SES_REL via SEPP (TS 23.502 §4.3.4.3 step 1a;
 #      TS 29.502 §5.2.2.8.2.3); H-SMF/H-UPF end at 0 and V-SMF/V-UPF at baseline (stable 5 s), no N16 Release.
 #   7. the home-routed session is re-established and pings the home N6 again.
-# Exits non-zero on any failure. Procedure: docs/procedures/RoamingRegistration.md.
+#
+# Usage: scripts/roaming-e2e.sh
+#   RECREATE=0      do not recreate sepp/smf/amf (they already run with the test-peer partners)
+#   WAIT=60         seconds allowed for health, registration and session waits
+#   SETTLE_WAIT=120 seconds allowed, before step 1, for the default UEs (every imsi- node in every running
+#                   container with the image of UE_CONTAINER) to be registered with only PS-ACTIVE sessions,
+#                   their session count equal to the V-SMF and V-UPF gauges, H-SMF/H-UPF at 0, and all of it
+#                   unchanged for 5 one-second polls. That count is the baseline of steps 5 and 6.
+#
+# Process ownership and cleanup: each roaming nr-ue records its PID in a pidfile inside UE_CONTAINER; only
+# a PID from those pidfiles that still runs our config is ever signalled. At start, any other nr-ue serving the
+# roaming SUPI is looked for first: if there is one it is reported and the script exits without touching any
+# process; only otherwise is a UE left by a killed run stopped. On the normal path, on error and on INT/TERM
+# our UEs are deregistered (switch-off), then stopped, and the config copies and pidfiles are removed (UE logs
+# are kept). A failed cleanup is reported. On the normal path the gauges must then return to the baseline (20 s).
+#
+# Exit codes: 0 all checks passed; 1 a check failed (or settle timed out, or cleanup failed); 2 missing
+# prerequisite, foreign roaming UE or unstoppable leftover UE; 130 INT; 143 TERM. Procedure: docs/procedures/RoamingRegistration.md.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,9 +46,14 @@ UE_CONTAINER="${UE_CONTAINER:-ueransim-ue}"
 HNRF_PORT="${HNRF_PORT:-8100}"
 SEPP_METRICS="${SEPP_METRICS:-http://localhost:9115/metrics}"
 WAIT="${WAIT:-60}"
+SETTLE_WAIT="${SETTLE_WAIT:-120}"
 UE_CFG_HOST="config/ueransim/ue-roaming.yaml"
 UE_CFG_CTR="/ueransim/config/ue-roaming.yaml"
 UE_LOG="/tmp/ue-roaming.log"
+UE_PIDFILE="/tmp/roaming-e2e-ue.pid"
+UE_NS_CTR="/ueransim/config/ue-roaming-nosessions.yaml"
+UE_NS_LOG="/tmp/ue-roaming-nosessions.log"
+UE_NS_PIDFILE="/tmp/roaming-e2e-ue-nosessions.pid"
 SUPI="imsi-001020000000001"
 DOM="5gc.mnc002.mcc001.3gppnetwork.org"
 HR_UE_POOL="${HR_UE_POOL:-10.70.0.}"        # H-SMF internet pool prefix (nf/smf/config/hsmf.yaml)
@@ -70,6 +92,117 @@ for c in hnrf hsepp sepp hausf hudm hudr hsmf hupf "$UE_CONTAINER"; do
 done
 ok "core, roaming profile and UE container are running"
 
+# --- roaming nr-ue process ownership -------------------------------------------------------------------
+# our_ue PIDFILE CFG [SIGNAL]: print the PID in PIDFILE if that process is alive and its cmdline still has
+# "-c CFG" (also true for the launching shell before exec); with SIGNAL, send it.
+our_ue() {
+  docker exec "$UE_CONTAINER" sh -c '
+    p=$(cat "$0" 2>/dev/null)
+    case "$p" in ""|*[!0-9]*) exit 1 ;; esac
+    c=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline") || exit 1
+    case " $c " in *" -c $1 "*) ;; *) exit 1 ;; esac
+    if [ -n "$2" ]; then kill -s "$2" "$p" 2>/dev/null || exit 1; fi
+    echo "$p"' "$1" "$2" "${3:-}"
+}
+ue_exited() { # secs pidfile cfg
+  local i=0
+  while our_ue "$2" "$3" >/dev/null; do
+    [ "$i" -lt "$1" ] || return 1
+    sleep 1; i=$((i + 1))
+  done
+}
+# start_ue PIDFILE CFG LOG: the old log is removed first, so no wait can read a previous run's output.
+start_ue() {
+  docker exec "$UE_CONTAINER" rm -f "$1" "$3" >/dev/null 2>&1
+  docker exec -d "$UE_CONTAINER" sh -c "echo \$\$ > $1; exec nr-ue -c $2 > $3 2>&1"
+}
+# stop_ue PIDFILE CFG: switch-off deregistration, then TERM, then KILL. No-op without a live process of ours.
+stop_ue() {
+  if our_ue "$1" "$2" >/dev/null; then
+    docker exec "$UE_CONTAINER" nr-cli "$SUPI" -e "deregister switch-off" >/dev/null 2>&1 || true
+    if ! ue_exited 5 "$1" "$2"; then
+      our_ue "$1" "$2" TERM >/dev/null
+      if ! ue_exited 5 "$1" "$2"; then
+        our_ue "$1" "$2" KILL >/dev/null
+        ue_exited 5 "$1" "$2" || { echo "  could not stop nr-ue $2 (pidfile $1)" >&2; return 1; }
+      fi
+    fi
+  fi
+  docker exec "$UE_CONTAINER" rm -f "$1" >/dev/null 2>&1 || true
+}
+# cleanup: idempotent. UE_MADE/NS_MADE say what this run created in the container.
+UE_MADE=0; NS_MADE=0
+cleanup_ue() { # made pidfile cfg
+  local i=0
+  [ "$1" = 1 ] || return 0
+  # A signal right after "docker exec -d" can arrive before the pidfile is written.
+  if docker exec "$UE_CONTAINER" test -f "$3" >/dev/null 2>&1; then
+    while [ "$i" -lt 3 ] && ! docker exec "$UE_CONTAINER" test -s "$2" >/dev/null 2>&1; do
+      sleep 1; i=$((i + 1))
+    done
+  fi
+  stop_ue "$2" "$3" && docker exec "$UE_CONTAINER" rm -f "$3" >/dev/null 2>&1
+}
+cleanup() {
+  cleanup_ue "$UE_MADE" "$UE_PIDFILE" "$UE_CFG_CTR" && UE_MADE=0
+  cleanup_ue "$NS_MADE" "$UE_NS_PIDFILE" "$UE_NS_CTR" && NS_MADE=0
+}
+# ues_left: after cleanup, name the UEs of this run that could not be cleaned up (empty if none).
+ues_left() {
+  local s=""
+  [ "$UE_MADE" = 1 ] && s="nr-ue -c ${UE_CFG_CTR} (pidfile ${UE_PIDFILE})"
+  [ "$NS_MADE" = 1 ] && s="${s:+${s}, }nr-ue -c ${UE_NS_CTR} (pidfile ${UE_NS_PIDFILE})"
+  echo "$s"
+}
+on_exit() { # status
+  local rc="$1" left
+  cleanup
+  left="$(ues_left)"
+  if [ -n "$left" ]; then
+    echo "cleanup failed, may still run in ${UE_CONTAINER}: ${left}" >&2
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  exit "$rc"
+}
+
+# A killed run may have left its UE behind: note which live PIDs are ours, stop them only after the check below.
+ours=""
+for pair in "${UE_PIDFILE}:${UE_CFG_CTR}" "${UE_NS_PIDFILE}:${UE_NS_CTR}"; do
+  if pid="$(our_ue "${pair%%:*}" "${pair##*:}")"; then ours="${ours} ${pid}"; fi
+done
+# Any other nr-ue serving the roaming SUPI is not ours: report it and exit before any process is touched.
+ue_procs="$(docker exec "$UE_CONTAINER" sh -c '
+  for d in /proc/[0-9]*; do
+    case " $1 " in *" ${d#/proc/} "*) continue ;; esac
+    a=$(tr "\0" "\n" 2>/dev/null < "$d/cmdline") || continue
+    case "$(printf "%s\n" "$a" | head -n 1)" in nr-ue|*/nr-ue) ;; *) continue ;; esac
+    f=$(printf "%s\n" "$a" | sed -n "/^-c$/{n;p;}")
+    case "$f" in /*) ;; *) f="$d/cwd/$f" ;; esac
+    s=other
+    case "$a" in *"$0"*|*ue-roaming*) s=serves ;; esac
+    grep -E "^supi:.*$0" "$f" >/dev/null 2>&1 && s=serves
+    echo "$s PID ${d#/proc/}: $(printf "%s " $a)"
+  done' "$SUPI" "$ours")"
+foreign="$(grep '^serves ' <<<"$ue_procs")"
+# nr-cli --dump cannot tell our UE from another, so it is consulted only without a live leftover of ours.
+if [ -z "$foreign" ] && [ -z "$ours" ] && docker exec "$UE_CONTAINER" nr-cli --dump 2>/dev/null | grep -x "$SUPI" >/dev/null; then
+  foreign="nr-cli --dump lists it; nr-ue processes: ${ue_procs:-none found}"
+fi
+if [ -n "$foreign" ]; then
+  echo "another nr-ue in ${UE_CONTAINER} already serves ${SUPI}; stop it and rerun:" >&2
+  echo "$foreign" >&2
+  exit 2
+fi
+for pair in "${UE_PIDFILE}:${UE_CFG_CTR}" "${UE_NS_PIDFILE}:${UE_NS_CTR}"; do
+  if pid="$(our_ue "${pair%%:*}" "${pair##*:}")"; then
+    echo "  stopping roaming nr-ue left by an earlier run (PID ${pid} in ${UE_CONTAINER})"
+  fi
+  stop_ue "${pair%%:*}" "${pair##*:}" || exit 2
+done
+trap 'rc=$?; trap "" INT TERM; on_exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # The default core is partner-free: load the test-peer partner (PLMN 001/02) into sepp and amf
 # for this run (partners are read at startup, so both are recreated). The SMF is recreated too so it
 # runs with the current config (peers.sepp, upf_n9_addr) for home-routed sessions.
@@ -100,6 +233,74 @@ amf_ready() { [ "$(docker inspect -f '{{.State.Running}}' amf 2>/dev/null)" = "t
 # (no grep -q after a pipe: with pipefail an early grep exit SIGPIPEs the writer and fails the test)
 wait_for "$WAIT" "amf up and gNB NG-set-up" amf_ready || exit 1
 
+# Session gauges. hsmf/hupf publish no ports: read their metrics from inside hupf (busybox wget; hsmf on hn4-net).
+# V-SMF/V-UPF also carry the non-roaming UE's sessions, so they are compared against a baseline.
+HSMF_IP="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{if eq $k "5gc-hn4"}}{{$v.IPAddress}}{{end}}{{end}}' hsmf 2>/dev/null)"
+# A failed fetch yields -1 (never a false 0); a successful fetch without the series yields 0.
+gauge_sum() { awk -v m="$1" '$1 ~ "^"m"([{ ]|$)" { s += $NF } END { printf "%d\n", s }'; }
+fetch_gauge() { # metric cmd...
+  local m="$1" body; shift
+  if body="$("$@" 2>/dev/null)" && [ -n "$body" ]; then gauge_sum "$m" <<<"$body"; else echo -1; fi
+}
+vsmf_sessions() { fetch_gauge fivegc_pdu_sessions_active curl -sf --max-time 5 http://localhost:9105/metrics; }
+vupf_sessions() { fetch_gauge fivegc_upf_pfcp_sessions_active curl -sf --max-time 5 http://localhost:9107/metrics; }
+hsmf_sessions() { fetch_gauge fivegc_pdu_sessions_active docker exec hupf wget -T 5 -qO- "http://${HSMF_IP}:9105/metrics"; }
+hupf_sessions() { fetch_gauge fivegc_upf_pfcp_sessions_active docker exec hupf wget -T 5 -qO- http://127.0.0.1:9107/metrics; }
+counts() { echo "V-SMF $(vsmf_sessions) V-UPF $(vupf_sessions) H-SMF $(hsmf_sessions) H-UPF $(hupf_sessions)"; }
+# at_counts VSMF VUPF HSMF HUPF: true when all four gauges have exactly these values.
+at_counts() { [ "$(vsmf_sessions)" -eq "$1" ] && [ "$(vupf_sessions)" -eq "$2" ] \
+  && [ "$(hsmf_sessions)" -eq "$3" ] && [ "$(hupf_sessions)" -eq "$4" ]; }
+
+# Default UEs: every imsi- node except the roaming SUPI, in every running container with the UE image.
+# One line per UE: container supi mm-state active-sessions other-sessions.
+UE_IMAGE="$(docker inspect -f '{{.Image}}' "$UE_CONTAINER" 2>/dev/null)"
+UE_STATE_SH='d=$(nr-cli --dump) || exit 1
+for s in $d; do
+  case "$s" in imsi-*) ;; *) continue ;; esac
+  [ "$s" = "$0" ] && continue
+  st=$(nr-cli "$s" -e status); l=$(nr-cli "$s" -e ps-list)
+  mm=$(printf "%s\n" "$st" | sed -n "s/^mm-state: *//p")
+  a=$(printf "%s\n" "$l" | grep -c "^ *state: PS-ACTIVE")
+  o=$(printf "%s\n" "$l" | grep "^ *state: " | grep -vc "state: PS-ACTIVE")
+  echo "$s ${mm:-?} $a $o"
+done'
+default_ue_state() {
+  local c out
+  for c in $(docker ps -q | xargs docker inspect -f '{{.Image}} {{.Name}}' | awk -v i="$UE_IMAGE" '$1 == i { sub(/^\//, "", $2); print $2 }' | sort); do
+    out="$(docker exec "$c" sh -c "$UE_STATE_SH" "$SUPI" 2>/dev/null)" || out="? nr-cli-failed 0 0"
+    [ -n "$out" ] && sed "s/^/$c /" <<<"$out"
+  done
+}
+# settle: sets B (V-SMF) and BU (V-UPF) once the conditions of the header hold for 5 polls in a row.
+B=""; BU=""
+settle() {
+  local end=$((SECONDS + SETTLE_WAIT)) stable=0 prev="" state="" v u hs hu sum
+  while :; do
+    state="$(default_ue_state)"
+    v="$(vsmf_sessions)"; u="$(vupf_sessions)"; hs="$(hsmf_sessions)"; hu="$(hupf_sessions)"
+    sum="$(awk '{ s += $4 } END { printf "%d\n", s }' <<<"$state")"
+    if [ -n "$state" ] && awk '$3 != "MM-REGISTERED/NORMAL-SERVICE" || $5 != 0 { x = 1 } END { exit x }' <<<"$state" \
+      && [ "$v" -eq "$sum" ] && [ "$u" -eq "$sum" ] && [ "$hs" -eq 0 ] && [ "$hu" -eq 0 ]; then
+      if [ "$state $v" = "$prev" ]; then stable=$((stable + 1)); else stable=1; prev="$state $v"; fi
+    else
+      stable=0; prev=""
+    fi
+    if [ "$stable" -ge 5 ]; then
+      B="$v"; BU="$u"
+      echo "  settled: $(grep -c . <<<"$state") default UEs, ${sum} active sessions, V-SMF ${v} V-UPF ${u} H-SMF 0 H-UPF 0"
+      return 0
+    fi
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
+  bad "core did not settle within ${SETTLE_WAIT}s"
+  echo "  --- default UEs (container supi mm-state active other) ---"
+  echo "${state:-  none found}"
+  echo "  V-SMF ${v} V-UPF ${u} H-SMF ${hs} H-UPF ${hu}"
+  return 1
+}
+settle || exit 1
+
 step "1. hNRF profiles carry the home FQDNs"
 for pair in AUSF:ausf UDM:udm UDR:udr SMF:smf; do
   type="${pair%%:*}"; short="${pair##*:}"
@@ -114,10 +315,10 @@ done
 step "2. roaming UE ${SUPI} registers on the 001/01 core"
 before="$(n32f_total)"
 echo "  n32f messages on local SEPP before: ${before:-?}"
-docker exec "$UE_CONTAINER" sh -c "pkill -f ue-roaming.yaml; rm -f ${UE_LOG}" >/dev/null 2>&1 || true
+UE_MADE=1
 docker cp "$UE_CFG_HOST" "${UE_CONTAINER}:${UE_CFG_CTR}" >/dev/null \
   && ok "ue-roaming.yaml copied into ${UE_CONTAINER}" || { bad "docker cp ue-roaming.yaml"; exit 1; }
-docker exec -d "$UE_CONTAINER" sh -c "nr-ue -c ${UE_CFG_CTR} > ${UE_LOG} 2>&1" \
+start_ue "$UE_PIDFILE" "$UE_CFG_CTR" "$UE_LOG" \
   && ok "second nr-ue started" || { bad "docker exec nr-ue"; exit 1; }
 
 registered=0; out=""
@@ -183,30 +384,27 @@ else
   bad "hsmf has no HomeRoutedPduSession log line"
 fi
 
-# Session gauges. hsmf/hupf publish no ports: read their metrics from inside hupf (busybox wget; hsmf on hn4-net).
-# V-SMF/V-UPF also carry the non-roaming UE's sessions, so they are compared against a baseline.
-HSMF_IP="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{if eq $k "5gc-hn4"}}{{$v.IPAddress}}{{end}}{{end}}' hsmf 2>/dev/null)"
-gauge_sum() { awk -v m="$1" '$1 ~ "^"m"([{ ]|$)" { s += $NF } END { printf "%d\n", s }'; }
-vsmf_sessions() { curl -s --max-time 5 http://localhost:9105/metrics | gauge_sum fivegc_pdu_sessions_active; }
-vupf_sessions() { curl -s --max-time 5 http://localhost:9107/metrics | gauge_sum fivegc_upf_pfcp_sessions_active; }
-hsmf_sessions() { docker exec hupf wget -qO- "http://${HSMF_IP}:9105/metrics" | gauge_sum fivegc_pdu_sessions_active; }
-hupf_sessions() { docker exec hupf wget -qO- http://127.0.0.1:9107/metrics | gauge_sum fivegc_upf_pfcp_sessions_active; }
-counts() { echo "V-SMF $(vsmf_sessions) V-UPF $(vupf_sessions) H-SMF $(hsmf_sessions) H-UPF $(hupf_sessions)"; }
-# at_counts VSMF VUPF HSMF HUPF: true when all four gauges have exactly these values.
-at_counts() { [ "$(vsmf_sessions)" -eq "$1" ] && [ "$(vupf_sessions)" -eq "$2" ] \
-  && [ "$(hsmf_sessions)" -eq "$3" ] && [ "$(hupf_sessions)" -eq "$4" ]; }
-
 step "5. UE switch-off deregistration releases the home-routed session (serving-network release, N16 Release)"
 if [ -z "$HSMF_IP" ]; then
   bad "hsmf has no address on 5gc-hn4"; echo; echo "roaming-e2e: ${PASS} passed, ${FAIL} failed"; exit 1
 fi
-h0="$(hsmf_sessions)"; v0="$(vsmf_sessions)"; u0="$(vupf_sessions)"
+# The home-routed session must still be there, or "released" below would pass vacuously.
+h0=0; end=$((SECONDS + 20))
+while :; do
+  h0="$(hsmf_sessions)"
+  [ "$h0" -ge 1 ] && at_counts $((B + h0)) $((BU + h0)) "$h0" "$h0" && break
+  if [ "$SECONDS" -ge "$end" ]; then
+    bad "home-routed session lost before deregistration (baseline V-SMF ${B} V-UPF ${BU}; now $(counts))"
+    break
+  fi
+  sleep 1
+done
 echo "  sessions before: $(counts)"
 t_dereg="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker exec "$UE_CONTAINER" nr-cli "$SUPI" -e "deregister switch-off" >/dev/null 2>&1 \
   && ok "nr-cli deregister switch-off accepted" || bad "nr-cli deregister switch-off failed"
 wait_for 20 "all roaming sessions released (H-SMF/H-UPF 0, V-SMF/V-UPF -${h0})" \
-  at_counts $((v0 - h0)) $((u0 - h0)) 0 0
+  at_counts "$B" "$BU" 0 0
 echo "  sessions after: $(counts)"
 smf_l="$(docker logs --since "$t_dereg" smf 2>&1)"
 grep -F "PFCP Session Modification Request sent (V-UPF UL FAR DROP)" <<<"$smf_l" >/dev/null \
@@ -214,22 +412,22 @@ grep -F "PFCP Session Modification Request sent (V-UPF UL FAR DROP)" <<<"$smf_l"
 grep -F "Nsmf_PDUSession_Release (ReleasePduSession) sent via SEPP" <<<"$smf_l" >/dev/null \
   && ok "V-SMF released the H-SMF session with Nsmf_PDUSession_Release (serving-network release)" \
   || bad "no N16 ReleasePduSession on deregistration"
-docker exec "$UE_CONTAINER" sh -c "pkill -f ue-roaming" >/dev/null 2>&1 || true
+cleanup_ue "$UE_MADE" "$UE_PIDFILE" "$UE_CFG_CTR" && UE_MADE=0
 
 step "6. UE-initiated release of the home-routed session (Nsmf_PDUSession_Update UE_REQ_PDU_SES_REL)"
 # A UE without configured sessions: UERANSIM re-requests every configured session that is not active about once
 # a second, which would re-create PSI 1 right after the release and hide the end state.
-UE_NS_CTR="/ueransim/config/ue-roaming-nosessions.yaml"; UE_NS_LOG="/tmp/ue-roaming-nosessions.log"
 ns_cfg="$(awk '/^sessions:/ { skip = 1; next } skip && /^[^ \t-]/ { skip = 0 } !skip' "$UE_CFG_HOST")"
 if grep -q '^sessions:' <<<"$ns_cfg"; then bad "could not strip sessions from ${UE_CFG_HOST}"; fi
+NS_MADE=1
 docker exec -i "$UE_CONTAINER" sh -c "cat > ${UE_NS_CTR}" <<<"$ns_cfg" \
   && ok "session-less roaming UE config written" || bad "write ${UE_NS_CTR}"
-docker exec -d "$UE_CONTAINER" sh -c "rm -f ${UE_NS_LOG}; nr-ue -c ${UE_NS_CTR} > ${UE_NS_LOG} 2>&1" \
+start_ue "$UE_NS_PIDFILE" "$UE_NS_CTR" "$UE_NS_LOG" \
   && ok "session-less roaming nr-ue started" || bad "docker exec nr-ue (session-less)"
 ns_registered() { docker exec "$UE_CONTAINER" cat "$UE_NS_LOG" 2>/dev/null \
   | grep -E "Initial Registration is successful|MM-REGISTERED/NORMAL-SERVICE" >/dev/null; }
 wait_for "$WAIT" "roaming UE registered again (no sessions configured)" ns_registered
-vB="$(vsmf_sessions)"; uB="$(vupf_sessions)"
+vB="$B"; uB="$BU"
 echo "  baseline: $(counts)"
 hr_ip() { docker exec "$UE_CONTAINER" ip -4 -o addr 2>/dev/null | grep -oE "inet ${HR_UE_POOL//./\\.}[0-9]+" | head -n 1 | cut -d' ' -f2; }
 establish_and_ping() { # label
@@ -280,6 +478,22 @@ if [ -n "$HR_IP" ]; then
 
   step "7. re-establish the home-routed session after the release"
   establish_and_ping "re-establish"
+fi
+
+step "cleanup"
+cleanup
+stopped="roaming UEs stopped, "
+left="$(ues_left)"
+if [ -n "$left" ]; then
+  stopped=""
+  bad "cleanup failed, may still run in ${UE_CONTAINER}: ${left}"
+fi
+end=$((SECONDS + 20))
+while ! at_counts "$B" "$BU" 0 0 && [ "$SECONDS" -lt "$end" ]; do sleep 1; done
+if at_counts "$B" "$BU" 0 0; then
+  echo "  ${stopped}gauges at baseline: $(counts)"
+else
+  bad "gauges not back to baseline V-SMF ${B} V-UPF ${BU} H-SMF 0 H-UPF 0 after cleanup: $(counts)"
 fi
 
 echo

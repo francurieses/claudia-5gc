@@ -27,7 +27,7 @@ type releaseActivateSender struct {
 	delDone chan string
 }
 
-func (r *releaseActivateSender) DeleteSMContext(_ context.Context, ref string) error {
+func (r *releaseActivateSender) ReleaseSMContext(_ context.Context, ref string, _ SMContextReleaseData) error {
 	r.mu.Lock()
 	r.deleted = append(r.deleted, ref)
 	r.mu.Unlock()

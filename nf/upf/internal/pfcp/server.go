@@ -356,6 +356,11 @@ type Server struct {
 	cpMu       sync.Mutex
 	cpPeerRTS  map[string]time.Time
 	cpAddrPeer map[string]string // source IP -> CP peer key
+	// cpAssoc holds the CP peers with an established PFCP association and
+	// cpAssocSeen the recently accepted Association Setup Requests (both
+	// guarded by cpMu, TS 29.244 §6.2.6.2.2, §6.4).
+	cpAssoc     map[string]struct{}
+	cpAssocSeen map[assocTxn]assocSeen
 	// cpFeatures holds the CP Function Features announced by each CP peer in
 	// its last Association Setup Request (guarded by cpMu).
 	cpFeatures map[string]cpPeerFeatures
@@ -413,6 +418,8 @@ func New(cfg Config, logger *slog.Logger, sessions *SessionTable) (*Server, erro
 		qosCfg:       cfg.QoS.normalized(),
 		cpPeerRTS:    make(map[string]time.Time),
 		cpAddrPeer:   make(map[string]string),
+		cpAssoc:      make(map[string]struct{}),
+		cpAssocSeen:  make(map[assocTxn]assocSeen),
 		cpFeatures:   make(map[string]cpPeerFeatures),
 	}, nil
 }
@@ -478,16 +485,24 @@ func (s *Server) dispatch(ctx context.Context, raddr *net.UDPAddr, msg pfcpmsg.M
 }
 
 func (s *Server) handleAssociationSetup(raddr *net.UDPAddr, req *pfcpmsg.AssociationSetupRequest) {
-	peer := cpPeerKey(req.NodeID, raddr)
-	s.learnCPAddr(raddr, peer)
-	s.observeCPPeerRTS(peer, req.RecoveryTimeStamp, "association_setup_request")
-	feat := s.recordCPFeatures(peer, req.CPFunctionFeatures)
 	resp := pfcpmsg.NewAssociationSetupResponse(
 		req.Sequence(),
 		pfcpie.NewNodeID("", "", upfNodeFQDN),
 		pfcpie.NewCause(pfcpie.CauseRequestAccepted),
 		pfcpie.NewRecoveryTimeStamp(s.recoveryTS),
 	)
+	if s.assocRetransmission(raddr, req) {
+		s.sendResponse(raddr, resp)
+		s.logger.Info("PFCP AssociationSetup retransmission answered", "remote", raddr,
+			"seq", req.Sequence(), "spec_ref", "TS 29.244 §6.4")
+		return
+	}
+	peer := cpPeerKey(req.NodeID, raddr)
+	s.learnCPAddr(raddr, peer)
+	// Sessions of an existing association are deleted before the response, so
+	// that a following Session Establishment is never purged.
+	s.establishCPAssociation(peer, req.RecoveryTimeStamp, req.PFCPSessionRetentionInformation)
+	feat := s.recordCPFeatures(peer, req.CPFunctionFeatures)
 	s.sendResponse(raddr, resp)
 	s.logger.Info("PFCP AssociationSetup accepted", "remote", raddr,
 		"peer_cp_features", feat.Names,
@@ -499,7 +514,7 @@ func (s *Server) handleAssociationSetup(raddr *net.UDPAddr, req *pfcpmsg.Associa
 func (s *Server) handleHeartbeat(raddr *net.UDPAddr, req *pfcpmsg.HeartbeatRequest) {
 	// Heartbeat carries no Node ID: attribute it to the peer by source IP,
 	// falling back to the Node ID learned at Association Setup.
-	s.observeCPPeerRTS(s.cpPeerForAddr(raddr), req.RecoveryTimeStamp, "heartbeat_request")
+	s.observeCPPeerRTS(s.cpPeerForAddr(raddr), req.RecoveryTimeStamp)
 	resp := pfcpmsg.NewHeartbeatResponse(req.Sequence(), pfcpie.NewRecoveryTimeStamp(s.recoveryTS))
 	s.sendResponse(raddr, resp)
 }

@@ -11,9 +11,14 @@ package sbi
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"strconv"
 
 	"github.com/francurieses/claudia-5gc/shared/logging"
+	"github.com/francurieses/claudia-5gc/shared/observability/metrics"
 )
 
 const (
@@ -23,6 +28,10 @@ const (
 	// UDMSDMCallbackPath receives Nudm_SDM ModificationNotification.
 	// Ref: TS 29.503 §5.2.2.5 (ModificationNotification; URI from §5.2.2.3 callbackReference), §6.1.6.2.21.
 	UDMSDMCallbackPath = "/namf-callback/v1/udm-sdm/modification-notify"
+	// SMContextStatusCallbackPath receives the Nsmf_PDUSession
+	// smContextStatusNotification; the AMF sends it as smContextStatusUri with
+	// /{supi}/{pduSessionId}/{notifyId} appended. Ref: TS 29.502 §6.1.5.2.
+	SMContextStatusCallbackPath = "/namf-callback/v1/sm-context-status"
 )
 
 // maxCallbackBodyBytes bounds a callback request body (own bound, not a spec value).
@@ -77,6 +86,12 @@ func (s *Server) handleUDMSDMNotify(w http.ResponseWriter, r *http.Request) {
 	log := logging.NewProcedureLogger(ctx, s.logger, "UDMSDMNotification").With(
 		"nf", "AMF", "interface", "Nudm", "direction", "IN",
 		"spec_ref", "TS 29.503 §5.2.2.5, §6.1.6.2.21")
+	// rel19 validates, correlates and applies the notification; rel17 / no
+	// profile keep the legacy log-and-204 below byte for byte.
+	if s.specLiteral() {
+		s.handleUDMSDMNotifyRel19(ctx, w, r)
+		return
+	}
 	var body struct {
 		NotifyItems     []json.RawMessage `json:"notifyItems"`
 		ResourceChanges []json.RawMessage `json:"resourceChanges"`
@@ -92,6 +107,84 @@ func (s *Server) handleUDMSDMNotify(w http.ResponseWriter, r *http.Request) {
 	log.Info("UDM SDM modification notification received",
 		"result", "OK", "subscription_id", body.SubscriptionID,
 		"items", len(body.NotifyItems)+len(body.ResourceChanges))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSMContextStatusNotify serves the SM context status notification: body
+// size (413, TS 29.500 §5.2.7.2), media type (415) and validation (400), then lookup of UE, PSI and notifyId (404
+// SUBSCRIPTION_NOT_FOUND), else 204. It does not use the per-UE serial queue.
+// Ref: TS 29.502 §5.2.2.5.1, §6.1.6.2.8; TS 29.500 §6.2.3.
+func (s *Server) handleSMContextStatusNotify(w http.ResponseWriter, r *http.Request) {
+	const procedure = "SMContextStatusNotify"
+	ctx := logging.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-Id"))
+	supi := r.PathValue("supi")
+	log := logging.NewProcedureLogger(ctx, s.logger, procedure).With(
+		"nf", "AMF", "interface", "Nsmf", "direction", "IN",
+		"spec_ref", "TS 29.502 §5.2.2.5.1", "supi", supi,
+		"pdu_session_id", r.PathValue("pduSessionId"))
+	result := "REJECT"
+	defer func() { metrics.ProcedureTotal.WithLabelValues("AMF", procedure, result).Inc() }()
+	reject := func(status int, cause, detail string) {
+		log.Warn("SM context status notification rejected",
+			"result", result, "cause", cause, "http_status", status, "detail", detail)
+		s.problem(w, status, cause, detail)
+	}
+
+	var body struct {
+		StatusInfo *struct {
+			ResourceStatus string `json:"resourceStatus"`
+			Cause          string `json:"cause"`
+		} `json:"statusInfo"`
+	}
+	mt, _, mtErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	isJSON := mtErr == nil && mt == "application/json"
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCallbackBodyBytes))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		// MAX_JSON_SIZE_EXCEEDED describes a JSON payload only.
+		cause := ""
+		if isJSON {
+			cause = "MAX_JSON_SIZE_EXCEEDED"
+		}
+		reject(http.StatusRequestEntityTooLarge, cause, "SmContextStatusNotification too large")
+		return
+	case err == nil && len(raw) > 0 && !isJSON:
+		reject(http.StatusUnsupportedMediaType, "", "application/json expected")
+		return
+	case err == nil:
+		err = json.Unmarshal(raw, &body)
+	}
+	if err != nil {
+		reject(http.StatusBadRequest, "INVALID_MSG_FORMAT", err.Error())
+		return
+	}
+	if body.StatusInfo == nil || body.StatusInfo.ResourceStatus == "" {
+		reject(http.StatusBadRequest, "MANDATORY_IE_MISSING", "statusInfo.resourceStatus is mandatory")
+		return
+	}
+	log = log.With("resource_status", body.StatusInfo.ResourceStatus)
+	const notFound = "SUBSCRIPTION_NOT_FOUND"
+	psi, perr := strconv.ParseUint(r.PathValue("pduSessionId"), 10, 8)
+	ue, ok := s.mgr.GetBySUPI(supi)
+	if !ok || perr != nil {
+		reject(http.StatusNotFound, notFound, "no such subscription")
+		return
+	}
+	if s.onSMContextStatus == nil {
+		result = "FAILURE"
+		log.Error("SM context status notification: no handler wired",
+			"result", result, "cause", "NOT_WIRED", "http_status", http.StatusInternalServerError)
+		s.problem(w, http.StatusInternalServerError, "SYSTEM_FAILURE", "notification handling not available")
+		return
+	}
+	if !s.onSMContextStatus(ctx, ue, uint8(psi), r.PathValue("notifyId"), body.StatusInfo.ResourceStatus) {
+		reject(http.StatusNotFound, notFound, "no such subscription")
+		return
+	}
+	result = "OK"
+	log.Info("SM context status notification processed",
+		"result", result, "cause", body.StatusInfo.Cause, "http_status", http.StatusNoContent)
 	w.WriteHeader(http.StatusNoContent)
 }
 

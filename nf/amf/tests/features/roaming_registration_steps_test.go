@@ -848,6 +848,9 @@ func rrConfirmWithHeaderEqualHomeAUSF(hdr, _ string) error {
 }
 
 func rrRejectCause(cause int) error {
+	if ngsW.active {
+		return ngsRejectCause(cause)
+	}
 	if err := rrW.driveToEnd(); err != nil {
 		return err
 	}

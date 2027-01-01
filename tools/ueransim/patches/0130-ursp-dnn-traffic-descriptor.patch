@@ -1,0 +1,108 @@
+--- a/src/ue/nas/ursp.hpp
++++ b/src/ue/nas/ursp.hpp
+@@ -35,6 +35,7 @@
+     std::vector<int> protocols;                      // IPv4 protocol / IPv6 next header
+     std::vector<std::pair<int, int>> portRanges;     // {low, high}
+     std::vector<int> connectionCapabilities;         // connection capability ids
++    std::vector<std::string> dnns;                   // 5GC mod: DNN (dotted)
+ };
+ 
+ // Route selection descriptor of a URSP rule (TS 24.526 §5.3).
+@@ -81,8 +82,9 @@
+ // Evaluate the URSP policy for a target token (a DNN, application name, or FQDN
+ // substring). Rules are considered in ascending precedence (lower value = higher
+ // priority, TS 24.526 §5.2). A rule applies when its traffic descriptor is
+-// match-all, an FQDN component contains the target, or one of its route selection
+-// descriptors routes to a DNN equal to the target. Returns the selected route
++// match-all, a DNN component equals the target (case-insensitive), an FQDN
++// component contains the target, or one of its route selection descriptors
++// routes to a DNN equal to the target. Returns the selected route
+ // selection descriptor (preferring the one whose DNN equals the target) and sets
+ // `matchInfo` to a human-readable reason, or nullptr when no rule applies.
+ const UrspRouteSelectionDescriptor *MatchUrspTarget(const UrspPolicy &policy, const std::string &target,
+--- a/src/ue/nas/ursp.cpp
++++ b/src/ue/nas/ursp.cpp
+@@ -7,6 +7,7 @@
+ #include "ursp.hpp"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <sstream>
+ #include <stdexcept>
+ 
+@@ -31,6 +32,8 @@
+ constexpr int kTdProtocolId = 0x30;
+ constexpr int kTdSingleRemotePort = 0x50;
+ constexpr int kTdRemotePortRange = 0x51;
++// 5GC mod: DNN type (TS 24.526 §5.2, Table 5.2.1).
++constexpr int kTdDnn = 0x88;
+ constexpr int kTdConnCapability = 0x90;
+ constexpr int kTdDestFqdn = 0x91;
+ 
+@@ -194,6 +197,12 @@
+             auto v = c.bytes(n);
+             for (auto x : v)
+                 td.connectionCapabilities.push_back(x);
++            break;
++        }
++        // 5GC mod: DNN type - one length octet + APN labels (TS 23.003).
++        case kTdDnn: {
++            int len = c.u8();
++            td.dnns.push_back(decodeApnLabels(c.bytes(len)));
+             break;
+         }
+         case kTdDestFqdn: {
+@@ -344,6 +353,14 @@
+             static_cast<uint8_t>(cause)};
+ }
+ 
++// 5GC mod: case-insensitive equality for DNN comparison.
++static bool equalsIgnoreCase(const std::string &a, const std::string &b)
++{
++    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
++               return std::tolower(x) == std::tolower(y);
++           });
++}
++
+ const UrspRouteSelectionDescriptor *MatchUrspTarget(const UrspPolicy &policy, const std::string &target,
+                                                     std::string &matchInfo)
+ {
+@@ -360,6 +377,25 @@
+         if (rule->rsds.empty())
+             continue;
+ 
++        // 5GC mod: a DNN traffic descriptor component equal to the target selects
++        // the rule; an RSD routing to that DNN is still preferred. All component
++        // types must match (TS 24.526 §4.2.2.2) and the target only gives a DNN,
++        // so a DNN combined with another type does not apply here.
++        const auto &td = rule->td;
++        const bool dnnOnly = td.fqdns.empty() && td.ipv4.empty() && td.protocols.empty() && td.portRanges.empty() &&
++                             td.connectionCapabilities.empty();
++        for (const auto &dnn : rule->td.dnns)
++        {
++            if (!dnnOnly || !equalsIgnoreCase(dnn, target))
++                continue;
++            matchInfo = "rule precedence " + std::to_string(rule->precedence) + " matched on DNN traffic descriptor '" +
++                        dnn + "'";
++            for (const auto &rsd : rule->rsds)
++                if (rsd.dnn && *rsd.dnn == target)
++                    return &rsd;
++            return &rule->rsds.front();
++        }
++
+         // Prefer an RSD that routes explicitly to the requested DNN.
+         for (const auto &rsd : rule->rsds)
+         {
+@@ -409,6 +445,12 @@
+         else
+         {
+             bool first = true;
++            // 5GC mod: DNN traffic descriptor components.
++            for (const auto &d : r.td.dnns)
++            {
++                os << (first ? "" : ", ") << "dnn=" << d;
++                first = false;
++            }
+             for (const auto &f : r.td.fqdns)
+             {
+                 os << (first ? "" : ", ") << "fqdn=" << f;

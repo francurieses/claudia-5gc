@@ -246,6 +246,10 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = s.Shutdown(shutCtx)
 	}()
 
+	// Only both unset selects cleartext; an incomplete pair is a start-up error.
+	if (s.cfg.SBI.TLS.CertFile == "") != (s.cfg.SBI.TLS.KeyFile == "") {
+		return errors.New("lmf: server: cert_file and key_file must both be set")
+	}
 	if s.cfg.SBI.TLS.CertFile != "" {
 		cert, err := tls.LoadX509KeyPair(s.cfg.SBI.TLS.CertFile, s.cfg.SBI.TLS.KeyFile)
 		if err != nil {
@@ -256,7 +260,9 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("lmf: server: load CA: %w", err)
 		}
 		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(caPEM)
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("lmf: server: load CA: no PEM certificate in %q", s.cfg.SBI.TLS.CAFile)
+		}
 
 		tlsCfg := &tls.Config{
 			Certificates: []tls.Certificate{cert},

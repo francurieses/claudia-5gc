@@ -1,7 +1,7 @@
 package server
 
 // sm_policy_udr_test.go — PCF reads/writes SM policy data through Nudr_DR.
-// Ref: UDR-001, TS 29.504 §5.2.13 / TS 29.519 §5.6.2.4.
+// Ref: UDR-001, TS 29.504 §5.2.2 / TS 29.519 §5.2.5.
 
 import (
 	"context"

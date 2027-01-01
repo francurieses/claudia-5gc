@@ -182,7 +182,8 @@ check_qos_mod() {
         red "  ✗ $UE_CONTAINER ($SUPI) has no PS-ACTIVE internet PDU session"; return 1
     fi
     since=$(now_ts)
-    resp=$(curl -sSk --max-time 10 -X POST "$SMF_MGMT/nsmf-management/v1/sessions/$psi/qos" \
+    resp=$(curl -sSk --max-time 10 --cert "$PKI_DIR/$SBI_CLIENT_NF.crt" --key "$PKI_DIR/$SBI_CLIENT_NF.key" \
+        -X POST "$SMF_MGMT/nsmf-management/v1/sessions/$psi/qos" \
         -H 'Content-Type: application/json' \
         -d "{\"5qi\":7,\"reason\":\"validate-ueransim-mod\",\"supi\":\"$SUPI\"}" \
         -w '\n%{http_code}' 2>/dev/null || true)

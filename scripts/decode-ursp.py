@@ -130,6 +130,9 @@ def decode_traffic_descriptor(raw: bytes) -> list[str]:
             parts.append(f"tos={raw[i:i+2].hex()}"); i += 2
         elif t == 0x80:  # flow label
             parts.append(f"flow-label={raw[i:i+3].hex()}"); i += 3
+        elif t == 0x88:  # DNN (length + APN labels)
+            ln = raw[i]; i += 1
+            parts.append(f"DNN={decode_apn(raw[i:i + ln])}"); i += ln
         elif t == 0x90:  # connection capabilities
             n = raw[i]; i += 1
             caps = [CONN_CAPS.get(raw[i + k], f"{raw[i + k]:#04x}") for k in range(n)]

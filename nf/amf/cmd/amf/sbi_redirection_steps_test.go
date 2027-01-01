@@ -30,6 +30,7 @@ import (
 	"github.com/cucumber/godog"
 
 	amfctx "github.com/francurieses/claudia-5gc/nf/amf/internal/context"
+	nasmsg "github.com/francurieses/claudia-5gc/nf/amf/internal/nas"
 	"github.com/francurieses/claudia-5gc/shared/capability"
 	"github.com/francurieses/claudia-5gc/shared/sbi"
 	"github.com/francurieses/claudia-5gc/shared/sbi/features"
@@ -306,7 +307,7 @@ func (w *redirWorld) deleteSMContext() error {
 	w.buildClient()
 	ctx, cancel := w.callCtx()
 	defer cancel()
-	w.callErr = w.client.DeleteSMContext(ctx, w.ctxRef)
+	w.callErr = w.client.ReleaseSMContext(ctx, w.ctxRef, nasmsg.SMContextReleaseData{})
 	w.finish()
 	return nil
 }
@@ -508,8 +509,12 @@ func (w *redirWorld) sameMethodPath(b, a string) error {
 	if ra.method != rb.method || ra.path != rb.path {
 		return fmt.Errorf("%s got %s %s, %s got %s %s", a, ra.method, ra.path, b, rb.method, rb.path)
 	}
-	if ra.method != http.MethodDelete {
-		return fmt.Errorf("expected a DELETE, got %s", ra.method)
+	want, suffix := http.MethodDelete, "/sm-contexts/"+w.ctxRef
+	if features.SpecLiteral(w.profile) {
+		want, suffix = http.MethodPost, suffix+"/release"
+	}
+	if ra.method != want || !strings.HasSuffix(ra.path, suffix) {
+		return fmt.Errorf("expected %s ...%s, got %s %s", want, suffix, ra.method, ra.path)
 	}
 	return nil
 }
@@ -576,7 +581,14 @@ func initRedirectionScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^mock `+mk+` answers UpdateSMContext on "([^"]*)" with (\d+)$`,
 		func(m, _ string, st int) error { return w.answersStatus(m, st) })
 	sc.Step(`^mock `+mk+` answers the SM context deletion on "([^"]*)" with (\d+) and Location "mock `+mk+` ([^"]*)"$`,
-		func(m, _ string, st int, t, p string) error { return w.answersRedirectLocation(m, st, t, p) })
+		func(m, _ string, st int, t, p string) error {
+			// The rel19 AMF releases with the release custom operation, so the
+			// redirect target is that operation on the other SMF (TS 29.502 §5.2.2.4).
+			if features.SpecLiteral(w.profile) {
+				p += "/release"
+			}
+			return w.answersRedirectLocation(m, st, t, p)
+		})
 	sc.Step(`^mock `+mk+` answers the SM context deletion on "([^"]*)" with (\d+)$`,
 		func(m, _ string, st int) error { return w.answersStatus(m, st) })
 

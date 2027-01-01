@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
@@ -24,8 +25,8 @@ import (
 )
 
 // n2HandoverState holds in-progress N2 handover state between HANDOVER REQUIRED and
-// HANDOVER NOTIFY. Created when the HANDOVER REQUEST is sent (after the PREPARING SMF leg);
-// consumed when HandoverNotify arrives (or dropped on preparation failure).
+// HANDOVER NOTIFY. Created at HANDOVER REQUIRED as soon as the UE is found; consumed by
+// HANDOVER NOTIFY, an abort or a newer HANDOVER REQUIRED (handover_abort.go).
 type n2HandoverState struct {
 	sourceGNB         *GNBContext
 	sourceRANUENGAPId int64
@@ -53,6 +54,8 @@ type n2HandoverState struct {
 	// notifyCD is the Criticality Diagnostics of the HANDOVER REQUIRED's ignored "notify"
 	// IEs; it goes into the HANDOVER COMMAND (TS 38.413 §10.3.4.2).
 	notifyCD *ngapType.CriticalityDiagnostics
+
+	n2AbortState // abort handling, handover_abort.go
 }
 
 // Spec references used by the Xn handover logs (TS 23.502 / TS 38.413 / TS 33.501).
@@ -742,6 +745,20 @@ func (s *Server) handleHandoverRequired(ctx context.Context, sourceGNB *GNBConte
 	}
 	log = log.With("supi", ue.SUPI)
 
+	// Registered before any check or queued work, so that a source reset or a second
+	// HANDOVER REQUIRED during the PREPARING leg is seen.
+	state := &n2HandoverState{
+		sourceGNB:         sourceGNB,
+		sourceRANUENGAPId: req.RANUENGAPId,
+		handoverType:      req.HandoverType,
+		causePresent:      req.CausePresent,
+		causeValue:        req.CauseValue,
+		correlationID:     logging.CorrelationID(ctx),
+		notifyCD:          req.NotifyCD,
+		n2AbortState:      n2AbortState{amfID: req.AMFUENGAPId, ue: ue},
+	}
+	s.startN2Handover(state)
+
 	// Resolve target gNB by matching GlobalRANNodeID bytes.
 	targetGNB := s.findGNBByGlobalID(req.TargetGlobalRANNodeID)
 	if targetGNB == nil {
@@ -750,7 +767,7 @@ func (s *Server) handleHandoverRequired(ctx context.Context, sourceGNB *GNBConte
 			"target_id_hex", hex.EncodeToString(req.TargetGlobalRANNodeID),
 			"connected_gnb_ids", strings.Join(s.connectedGNBIDs(), ","),
 		)
-		s.rejectHandoverPreparation(log, sourceGNB, req, "unknown-target-id",
+		s.failN2Preparation(state, "unknown-target-id",
 			ngapCausePresentRadioNetwork, int64(ngapType.CauseRadioNetworkPresentUnknownTargetID))
 		return
 	}
@@ -759,7 +776,7 @@ func (s *Server) handleHandoverRequired(ctx context.Context, sourceGNB *GNBConte
 			"interface", "N2", "direction", "IN", "spec_ref", refN2Required,
 			"target_id_hex", hex.EncodeToString(req.TargetGlobalRANNodeID),
 		)
-		s.rejectHandoverPreparation(log, sourceGNB, req, "unknown-target-id",
+		s.failN2Preparation(state, "unknown-target-id",
 			ngapCausePresentRadioNetwork, int64(ngapType.CauseRadioNetworkPresentUnknownTargetID))
 		return
 	}
@@ -768,6 +785,10 @@ func (s *Server) handleHandoverRequired(ctx context.Context, sourceGNB *GNBConte
 		"target_gnb_addr", targetGNB.remoteAddrString(),
 		"target_gnb_name", targetGNB.Name,
 	)
+
+	if !s.setN2Target(state, targetGNB) {
+		return // aborted meanwhile
+	}
 
 	// Side-effect-free pre-check: the NH chain is advanced only once the SMF leg left at least
 	// one PDU session, so a preparation that fails at the SMF consumes no NCC (same rule as
@@ -778,23 +799,26 @@ func (s *Server) handleHandoverRequired(ctx context.Context, sourceGNB *GNBConte
 	if !chainOK {
 		log.Error("HandoverRequired: no usable security context — NH chain not initialised",
 			"interface", "N2", "direction", "IN", "result", smfResultFailure, "spec_ref", "TS 33.501 §6.9.2.3.3")
-		s.rejectHandoverPreparation(log, sourceGNB, req, "no-nh-chain",
-			ngapType.CausePresentMisc, int64(ngapType.CauseMiscPresentUnspecified))
+		s.failN2Preparation(state, "no-nh-chain", ngapType.CausePresentMisc, n2CauseMiscUnspecified)
 		return
 	}
 
 	// The SMF leg blocks: run it on the UE's serial queue so the source gNB association's
 	// read loop keeps serving other UEs (nf/amf/internal/ngap/CLAUDE.md).
 	ue.EnqueueSerial(func() {
-		s.continueHandoverPreparation(ctx, log, ue, sourceGNB, targetGNB, req)
+		s.continueHandoverPreparation(ctx, log, state, targetGNB, req)
 	})
 }
 
 // continueHandoverPreparation runs the PREPARING SMF leg, advances NH/NCC and sends the
 // HANDOVER REQUEST. It runs on the UE's serial queue.
 // Ref: TS 23.502 §4.9.1.3.2 steps 3-8; docs/procedures/XnHandover.md §4.6.
-func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logger, ue *amfctx.UEContext,
-	sourceGNB, targetGNB *GNBContext, req *HandoverRequiredMsg) {
+func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logger, state *n2HandoverState,
+	targetGNB *GNBContext, req *HandoverRequiredMsg) {
+	if !s.ownsN2Handover(state) {
+		return // aborted or superseded while queued
+	}
+	ue := state.ue
 	timeout := s.smfUpdateTimeout()
 	hook := s.onHandoverRequired
 
@@ -875,8 +899,7 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 		log.Error("HandoverRequired: mandatory HandoverRequest IE unavailable — preparation aborted",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "missing_ie", missing,
 			"spec_ref", "TS 38.413 §9.2.3.4 Table 9.2.3.4-1")
-		s.rejectHandoverPreparation(log, sourceGNB, req, "missing-ie-"+missing,
-			ngapType.CausePresentMisc, int64(ngapType.CauseMiscPresentUnspecified))
+		s.failN2Preparation(state, "missing-ie-"+missing, ngapType.CausePresentMisc, n2CauseMiscUnspecified)
 		return
 	}
 
@@ -894,7 +917,7 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				outs[i] = s.n2PreparingSMF(ctx, log, hook, timeout, c, req.Target)
+				outs[i] = s.n2PreparingSMF(ctx, log, state, hook, timeout, c, req.Target)
 			}()
 		}
 		wg.Wait()
@@ -911,12 +934,14 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 	}
 	if len(sessions) == 0 {
 		// Every candidate was rejected by the SMF: no NCC consumed, no pending state.
-		s.rejectHandoverPreparation(log, sourceGNB, req, causeSMFRejectedAll, ngapCausePresentRadioNetwork,
-			int64(ngapType.CauseRadioNetworkPresentHoFailureInTarget5GCNgranNodeOrTargetSystem))
+		s.failN2Preparation(state, causeSMFRejectedAll, ngapCausePresentRadioNetwork, n2CauseTargetFailure)
 		return
 	}
 	prepReleased = append(prepReleased, unknown...)
 
+	if !s.ownsN2Handover(state) {
+		return // aborted during the PREPARING leg: no NCC consumed, nothing to send
+	}
 	// Advance the per-UE NH chain: NCC := (NCC+1) mod 8, NH := KNH(KAMF, NH_prev).
 	// Ref: TS 33.501 §6.9.2.3.3, Annex A.10
 	ue.Lock()
@@ -925,8 +950,7 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 	if !nhOK {
 		log.Error("HandoverRequired: no usable security context — NH chain not initialised",
 			"interface", "N2", "direction", "IN", "result", smfResultFailure, "spec_ref", "TS 33.501 §6.9.2.3.3")
-		s.rejectHandoverPreparation(log, sourceGNB, req, "no-nh-chain",
-			ngapType.CausePresentMisc, int64(ngapType.CauseMiscPresentUnspecified))
+		s.failN2Preparation(state, "no-nh-chain", ngapType.CausePresentMisc, n2CauseMiscUnspecified)
 		return
 	}
 	log.Info("HandoverRequired: NH chain advanced",
@@ -945,42 +969,28 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 		s.cfg.MCC, s.cfg.MNC,
 		s.cfg.RegionID, s.cfg.SetID, s.cfg.AMFID,
 	)
+	if s.failHandoverRequestBuild {
+		pdu = nil
+	}
 	if pdu == nil {
 		log.Error("BuildHandoverRequest failed",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "spec_ref", "TS 38.413 §9.2.3.4")
-		s.rejectHandoverPreparation(log, sourceGNB, req, "encode-failure",
-			ngapType.CausePresentMisc, int64(ngapType.CauseMiscPresentUnspecified))
+		s.failN2Preparation(state, "encode-failure", ngapType.CausePresentMisc, n2CauseMiscUnspecified)
 		return
 	}
 
-	// Pending state is stored BEFORE the HANDOVER REQUEST is written so a fast target
-	// HANDOVER REQUEST ACKNOWLEDGE always finds it; consumed by
-	// handleHandoverRequestAcknowledge / HandoverNotify.
-	state := &n2HandoverState{
-		sourceGNB:         sourceGNB,
-		sourceRANUENGAPId: req.RANUENGAPId,
-		targetGNB:         targetGNB,
-		handoverType:      req.HandoverType,
-		causePresent:      req.CausePresent,
-		causeValue:        req.CauseValue,
-		prepReleased:      prepReleased,
-		correlationID:     logging.CorrelationID(ctx),
-		notifyCD:          req.NotifyCD,
+	// REQUESTED is set BEFORE the HANDOVER REQUEST is written so a fast target answer
+	// always finds it, and an abort from here on keeps a tombstone.
+	if !s.advanceN2Phase(state, n2PhaseRequested, func() { state.prepReleased = prepReleased }) {
+		return
 	}
-	s.pendingN2HOMu.Lock()
-	s.pendingN2HO[req.AMFUENGAPId] = state
-	s.pendingN2HOMu.Unlock()
-
 	if _, err := targetGNB.writeNGAP(pdu); err != nil {
 		log.Error("HandoverRequest send failed",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "error", err, "spec_ref", "TS 38.413 §8.4.2.2")
-		s.pendingN2HOMu.Lock()
-		if s.pendingN2HO[req.AMFUENGAPId] == state {
-			delete(s.pendingN2HO, req.AMFUENGAPId)
+		if !s.abortN2Handover(state, n2AbortSpec{reason: "target-send-failure", answer: true, noTombstone: true,
+			causePresent: ngapType.CausePresentMisc, causeValue: n2CauseMiscUnspecified}) {
+			s.removeN2Tombstone(state)
 		}
-		s.pendingN2HOMu.Unlock()
-		s.rejectHandoverPreparation(log, sourceGNB, req, "target-send-failure",
-			ngapType.CausePresentMisc, int64(ngapType.CauseMiscPresentUnspecified))
 		return
 	}
 	log.Info("HandoverRequest sent to target gNB",
@@ -997,7 +1007,8 @@ func (s *Server) continueHandoverPreparation(ctx context.Context, log *slog.Logg
 // n2PreparingSMF performs the PREPARING UpdateSMContext (hoState=PREPARING,
 // HANDOVER_REQUIRED) of one candidate PDU session and classifies the answer.
 // Ref: TS 23.502 §4.9.1.3.2 steps 3-6; TS 29.502 §5.2.2.3.4.
-func (s *Server) n2PreparingSMF(ctx context.Context, base *slog.Logger, hook HandoverRequiredHook, timeout time.Duration,
+func (s *Server) n2PreparingSMF(ctx context.Context, base *slog.Logger, state *n2HandoverState,
+	hook HandoverRequiredHook, timeout time.Duration,
 	c hoCandidate, target HOTargetID) hoPrepOutcome {
 	base.Info("UpdateSMContext for N2 handover preparation (PREPARING)",
 		"interface", "Nsmf", "direction", "OUT", "message_type", "UpdateSMContext",
@@ -1006,6 +1017,7 @@ func (s *Server) n2PreparingSMF(ctx context.Context, base *slog.Logger, hook Han
 	res, dur, timedOut := callSMFBounded(ctx, timeout, func(cctx context.Context) SMFUpdateResult {
 		return hook(cctx, c.ref, c.required, target)
 	})
+	state.trackPrepare(c.psi, c.ref, res)
 	log := base.With("interface", "Nsmf", "direction", "IN", "message_type", "UpdateSMContextResponse",
 		"pdu_session_id", c.psi, "n2_sm_info_type", res.N2SmInfoType, "ho_state", res.HoState,
 		"http_status", res.HTTPStatus, "duration_ms", dur.Milliseconds(), "spec_ref", refN2PreparingResp)
@@ -1068,11 +1080,31 @@ func n2RejectedRelease(log *slog.Logger, res SMFUpdateResult, timedOut bool, psi
 	return rel
 }
 
-// rejectHandoverPreparation sends a HANDOVER PREPARATION FAILURE to the source
-// gNB (PPID 60 via writeNGAP). log carries the procedure fields only.
-// Ref: TS 38.413 §8.4.1.3, §9.2.3.3.
+// rejectHandoverPreparation refuses a HANDOVER REQUIRED that has no pending state (unknown
+// UE). log carries the procedure fields only. Ref: TS 38.413 §8.4.1.3, §9.2.3.3.
 func (s *Server) rejectHandoverPreparation(log *slog.Logger, sourceGNB *GNBContext, req *HandoverRequiredMsg,
 	reason string, causePresent int, causeValue int64) {
+	result := smfResultReject
+	if err := s.sendHandoverPreparationFailure(log, sourceGNB, req.AMFUENGAPId, req.RANUENGAPId, reason,
+		causePresent, causeValue, req.NotifyCD, nil); err != nil {
+		result = smfResultFailure
+	}
+	metrics.HandoverTotal.WithLabelValues("AMF", "n2", result).Inc()
+	metrics.ProcedureTotal.WithLabelValues("AMF", procN2Handover, result).Inc()
+}
+
+// failN2Preparation aborts a pending handover before the target answered: the source gets
+// the failure and no tombstone or target release is needed.
+func (s *Server) failN2Preparation(state *n2HandoverState, reason string, causePresent int, causeValue int64) {
+	s.abortN2Handover(state, n2AbortSpec{reason: reason, answer: true,
+		causePresent: causePresent, causeValue: causeValue})
+}
+
+// sendHandoverPreparationFailure sends a HANDOVER PREPARATION FAILURE to the source gNB
+// (PPID 60 via writeNGAP). The error reports a source that was not answered.
+// Ref: TS 38.413 §8.4.1.3, §9.2.3.3.
+func (s *Server) sendHandoverPreparationFailure(log *slog.Logger, sourceGNB *GNBContext, amfID, ranID int64,
+	reason string, causePresent int, causeValue int64, cd *ngapType.CriticalityDiagnostics, container []byte) error {
 	log.Warn("HandoverPreparationFailure",
 		"interface", "N2",
 		"direction", "OUT",
@@ -1081,18 +1113,18 @@ func (s *Server) rejectHandoverPreparation(log *slog.Logger, sourceGNB *GNBConte
 		"cause", reason,
 		"spec_ref", refN2PrepFailure,
 	)
-	metrics.HandoverTotal.WithLabelValues("AMF", "n2", "REJECT").Inc()
-	metrics.ProcedureTotal.WithLabelValues("AMF", procN2Handover, "REJECT").Inc()
-	pdu := BuildHandoverPreparationFailureWithDiagnostics(req.AMFUENGAPId, req.RANUENGAPId, causePresent, causeValue, req.NotifyCD)
+	pdu := buildHandoverPreparationFailure(amfID, ranID, causePresent, causeValue, cd, container)
 	if pdu == nil {
 		log.Error("failed to build HandoverPreparationFailure",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "cause", reason, "spec_ref", "TS 38.413 §9.2.3.3")
-		return
+		return fmt.Errorf("ngap: build HandoverPreparationFailure")
 	}
 	if _, err := sourceGNB.writeNGAP(pdu); err != nil {
 		log.Error("send HandoverPreparationFailure failed",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "error", err, "spec_ref", refN2PrepFailure)
+		return fmt.Errorf("ngap: send HandoverPreparationFailure: %w", err)
 	}
+	return nil
 }
 
 // n2Outcome is the per-PSI result of the N2 handover SMF leg.
@@ -1120,13 +1152,9 @@ func (s *Server) handleHandoverRequestAcknowledge(ctx context.Context, targetGNB
 	}
 
 	s.pendingN2HOMu.Lock()
-	state, ok2 := s.pendingN2HO[ack.AMFUENGAPId]
-	if ok2 {
-		state.tgtToSrcContainer = ack.TargetToSourceTransparentContainer
-		state.targetRANUENGAPId = ack.RANUENGAPId
-	}
+	peek := s.pendingN2HO[ack.AMFUENGAPId]
 	s.pendingN2HOMu.Unlock()
-	ctx = n2HandoverContext(ctx, state)
+	ctx = n2HandoverContext(ctx, peek)
 
 	base := s.n2Base(ctx, ack.AMFUENGAPId).With("new_ran_ue_ngap_id", ack.RANUENGAPId)
 	base.Info("HandoverRequestAcknowledge received from target gNB",
@@ -1134,15 +1162,15 @@ func (s *Server) handleHandoverRequestAcknowledge(ctx context.Context, targetGNB
 		"admitted_sessions", len(ack.AdmittedSessions), "failed_sessions", len(ack.FailedSessions),
 		"spec_ref", refN2Ack)
 
-	if !ok2 {
-		base.Warn("HandoverRequestAcknowledge: no pending N2 handover for UE",
-			"interface", "N2", "direction", "IN", "spec_ref", refN2Ack)
+	state := s.acceptHandoverRequestAck(ctx, targetGNB, ack)
+	if state == nil {
 		return
 	}
 
 	ue, found := s.mgr.GetByNGAPId(ack.AMFUENGAPId)
 	if !found {
 		base.Warn("HandoverRequestAcknowledge: UE not found", "interface", "N2", "direction", "IN", "spec_ref", refN2Ack)
+		s.abortN2UEGone(state)
 		return
 	}
 	base = base.With("supi", ue.SUPI)
@@ -1156,6 +1184,9 @@ func (s *Server) handleHandoverRequestAcknowledge(ctx context.Context, targetGNB
 // gNB. It runs on the UE's serial queue. Ref: docs/procedures/XnHandover.md §7.4.5, §5.1 E14-E19.
 func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Logger, ue *amfctx.UEContext,
 	targetGNB *GNBContext, ack *HandoverRequestAckMsg, state *n2HandoverState) {
+	if !s.ownsN2Handover(state) {
+		return // aborted while queued: the SMF cancel is queued behind this task
+	}
 	timeout := s.smfUpdateTimeout()
 	hook := s.onHandoverReqAck
 	failHook := s.onHandoverResAllocFail
@@ -1190,7 +1221,7 @@ func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Log
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				outs[i] = s.n2PrepareSMF(ctx, base, hook, timeout, adm.PDUSessionID, ref, adm.HandoverRequestAcknowledgeTransfer)
+				outs[i] = s.n2PrepareSMF(ctx, base, state, hook, timeout, adm.PDUSessionID, ref, adm.HandoverRequestAcknowledgeTransfer)
 			}()
 		}
 	}
@@ -1211,7 +1242,7 @@ func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Log
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			failOuts[i] = s.n2ForwardResAllocFail(ctx, base, failHook, timeout, f.PDUSessionID, ref,
+			failOuts[i] = s.n2ForwardResAllocFail(ctx, base, state, failHook, timeout, f.PDUSessionID, ref,
 				f.HandoverResourceAllocationUnsuccessfulTransfer)
 		}()
 	}
@@ -1267,23 +1298,23 @@ func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Log
 	if (hook != nil || len(ack.FailedSessions) > 0) && len(handled) == 0 {
 		// E19: no PDU session left for IE 59 (all admitted PSIs failed at the SMF / the target
 		// admitted none).
-		s.pendingN2HOMu.Lock()
-		if s.pendingN2HO[ack.AMFUENGAPId] == state {
-			delete(s.pendingN2HO, ack.AMFUENGAPId)
-		}
-		s.pendingN2HOMu.Unlock()
-		s.rejectHandoverPreparation(base, state.sourceGNB,
-			&HandoverRequiredMsg{AMFUENGAPId: ack.AMFUENGAPId, RANUENGAPId: state.sourceRANUENGAPId},
-			causeSMFRejectedAll, ngapCausePresentRadioNetwork,
-			int64(ngapType.CauseRadioNetworkPresentHoFailureInTarget5GCNgranNodeOrTargetSystem))
+		s.abortN2Handover(state, n2AbortSpec{reason: causeSMFRejectedAll, answer: true, targetUp: true, noCD: true,
+			causePresent: ngapCausePresentRadioNetwork, causeValue: n2CauseTargetFailure})
+		return
+	}
+
+	if _, still := s.mgr.GetByNGAPId(ack.AMFUENGAPId); !still {
+		s.abortN2UEGone(state)
 		return
 	}
 
 	// Remember only the SMF-accepted set (HandoverNotify / a later step 12 touch only these).
-	s.pendingN2HOMu.Lock()
-	state.admittedSessions = accepted
-	state.targetFailed = targetFailed
-	s.pendingN2HOMu.Unlock()
+	if !s.advanceN2Phase(state, n2PhaseAcked, func() {
+		state.admittedSessions = accepted
+		state.targetFailed = targetFailed
+	}) {
+		return
+	}
 
 	cmdPDU := BuildHandoverCommandWithDiagnostics(
 		ack.AMFUENGAPId,
@@ -1294,15 +1325,29 @@ func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Log
 		ack.TargetToSourceTransparentContainer,
 		state.notifyCD,
 	)
+	if s.failHandoverCommandBuild {
+		cmdPDU = nil
+	}
 	if cmdPDU == nil {
 		base.Error("BuildHandoverCommand failed",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "spec_ref", refN2Command)
+		s.abortN2Handover(state, n2AbortSpec{reason: abortCommandEncode, answer: true, targetUp: true,
+			causePresent: ngapType.CausePresentMisc, causeValue: n2CauseMiscUnspecified})
 		return
 	}
 
+	// COMMANDED is set after the build and before the write.
+	if !s.advanceN2Phase(state, n2PhaseCommanded, nil) {
+		return
+	}
 	if _, err := state.sourceGNB.writeNGAP(cmdPDU); err != nil {
 		base.Error("HandoverCommand send to source gNB failed",
 			"interface", "N2", "direction", "OUT", "result", smfResultFailure, "error", err, "spec_ref", refN2Command)
+		if !s.abortN2Handover(state, n2AbortSpec{reason: abortCommandSend, answer: true, commandFailed: true, targetUp: true,
+			causePresent: ngapType.CausePresentMisc, causeValue: n2CauseMiscUnspecified}) {
+			// Claimed during the write by a trigger that left the answer to the writer.
+			s.answerOwedN2Source(base, state)
+		}
 		return
 	}
 	base.Info("HandoverCommand sent to source gNB",
@@ -1317,9 +1362,14 @@ func (s *Server) completeHandoverPreparation(ctx context.Context, base *slog.Log
 
 	// Register UE in target gNB's UEs map so that HandoverNotify can find the
 	// gNB entry and update the UE context after the handover completes.
-	targetGNB.mu.Lock()
-	targetGNB.UEs[ack.RANUENGAPId] = ue
-	targetGNB.mu.Unlock()
+	addN2TargetEntry(state, targetGNB, ack.RANUENGAPId, ue)
+}
+
+// abortN2UEGone is trigger T7: the UE context disappeared while the target was preparing.
+func (s *Server) abortN2UEGone(state *n2HandoverState) {
+	s.abortN2Handover(state, n2AbortSpec{reason: abortUEGone, answer: true, targetUp: true,
+		causePresent: ngapCausePresentRadioNetwork,
+		causeValue:   int64(ngapType.CauseRadioNetworkPresentUnknownLocalUENGAPID)})
 }
 
 // hoResAllocFailCause decodes the Cause of a target's HandoverResourceAllocationUnsuccessfulTransfer
@@ -1338,13 +1388,15 @@ func hoResAllocFailCause(b []byte) (present int, value int64, ok bool) {
 // §5.2.2.3.4.2), which the AMF counts as OK on this leg (C2); the outcome is only logged; it returns the SMF's HandoverPreparationUnsuccessfulTransfer
 // when one came back and is valid, else nil.
 // Ref: TS 23.502 §4.9.1.3.2 steps 10-12; TS 29.502 §5.2.2.3.4.
-func (s *Server) n2ForwardResAllocFail(ctx context.Context, base *slog.Logger, hook SMFTransferHook, timeout time.Duration,
+func (s *Server) n2ForwardResAllocFail(ctx context.Context, base *slog.Logger, state *n2HandoverState,
+	hook SMFTransferHook, timeout time.Duration,
 	psi uint8, ref string, transfer []byte) []byte {
 	base.Info("UpdateSMContext for N2 handover resource allocation failure",
 		"interface", "Nsmf", "direction", "OUT", "message_type", "UpdateSMContext",
 		"n2_sm_info_type", n2InfoHandoverResAllocFl, "ho_state", hoStatePrepared,
 		"pdu_session_id", psi, "spec_ref", refN2ResAllocFail)
 	res, dur, timedOut := callSMF(ctx, timeout, hook, ref, transfer)
+	state.trackResAllocFail(psi, ref, res)
 	log := base.With("interface", "Nsmf", "direction", "IN", "message_type", "UpdateSMContextResponse",
 		"pdu_session_id", psi, "n2_sm_info_type", res.N2SmInfoType, "ho_state", res.HoState,
 		"http_status", res.HTTPStatus, "duration_ms", dur.Milliseconds(), "spec_ref", refN2ResAllocFailResp)
@@ -1373,13 +1425,15 @@ func (s *Server) n2ForwardResAllocFail(ctx context.Context, base *slog.Logger, h
 
 // n2PrepareSMF performs the HANDOVER_REQ_ACK UpdateSMContext (hoState=PREPARED) of one
 // admitted PDU session and classifies the answer (doc §5.1 E14-E17).
-func (s *Server) n2PrepareSMF(ctx context.Context, base *slog.Logger, hook SMFTransferHook, timeout time.Duration,
+func (s *Server) n2PrepareSMF(ctx context.Context, base *slog.Logger, state *n2HandoverState,
+	hook SMFTransferHook, timeout time.Duration,
 	psi uint8, ref string, transfer []byte) n2Outcome {
 	base.Info("UpdateSMContext for N2 handover preparation",
 		"interface", "Nsmf", "direction", "OUT", "message_type", "UpdateSMContext",
 		"n2_sm_info_type", n2InfoHandoverReqAck, "ho_state", hoStatePrepared,
 		"pdu_session_id", psi, "spec_ref", refN2SMFReq)
 	res, dur, timedOut := callSMF(ctx, timeout, hook, ref, transfer)
+	state.trackPrepare(psi, ref, res)
 	log := base.With("interface", "Nsmf", "direction", "IN", "message_type", "UpdateSMContextResponse",
 		"pdu_session_id", psi, "n2_sm_info_type", res.N2SmInfoType, "http_status", res.HTTPStatus,
 		"duration_ms", dur.Milliseconds(), "spec_ref", refN2SMFResp)
@@ -1434,24 +1488,25 @@ func (s *Server) handleHandoverNotify(ctx context.Context, targetGNB *GNBContext
 	}
 
 	s.pendingN2HOMu.Lock()
-	state, ok2 := s.pendingN2HO[notify.AMFUENGAPId]
-	delete(s.pendingN2HO, notify.AMFUENGAPId)
+	peek := s.pendingN2HO[notify.AMFUENGAPId]
 	s.pendingN2HOMu.Unlock()
-	ctx = n2HandoverContext(ctx, state)
+	ctx = n2HandoverContext(ctx, peek)
 
 	log := s.n2Base(ctx, notify.AMFUENGAPId).With("ran_ue_ngap_id", notify.RANUENGAPId)
 	log.Info("HandoverNotify received from target gNB — handover complete",
 		"interface", "N2", "direction", "IN", "message_type", "HandoverNotify", "spec_ref", refN2Notify)
 
-	if !ok2 {
-		log.Warn("HandoverNotify: no pending N2 handover for UE",
-			"interface", "N2", "direction", "IN", "spec_ref", refN2Notify)
+	// Only the NOTIFY of the pending target, after HANDOVER COMMAND, claims the handover.
+	state := s.claimHandoverNotify(ctx, targetGNB, notify.AMFUENGAPId, notify.RANUENGAPId)
+	if state == nil {
 		return
 	}
 
 	ue, found := s.mgr.GetByNGAPId(notify.AMFUENGAPId)
 	if !found {
+		// T8: release the target and cancel; the source is past HANDOVER COMMAND.
 		log.Warn("HandoverNotify: UE not found", "interface", "N2", "direction", "IN", "spec_ref", refN2Notify)
+		s.abortN2NotifyUEGone(state)
 		return
 	}
 	log = log.With("supi", ue.SUPI)

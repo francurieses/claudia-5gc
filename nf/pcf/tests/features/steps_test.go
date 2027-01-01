@@ -15,7 +15,8 @@
 //	pcf_openapi_conformance.feature  Rel-17 OpenAPI wire behaviour (PCF-003)
 //	am_policy.feature                Npcf_AMPolicyControl create/delete (TS 29.507)
 //	sm_policy_update.feature         SM policy association update (TS 29.512 §5.2.2.3)
-//	ursp.feature                     @e2e: needs AMF + UDR + UERANSIM, excluded here
+//	udr_policy_data_path.feature     N36 policy-data paths and legacy fallback (TS 29.519)
+//	ursp.feature                     UE policy delivery through the AMF (TS 29.525, TS 29.518)
 //
 // Tag handling: "@e2e" scenarios (live stack) are always excluded.
 //
@@ -118,6 +119,18 @@ type world struct {
 	pki        *testPKI
 	restoreEnv []func()
 
+	// Nbsf_Management_Register scenarios (pcf_binding_endpoint.feature)
+	bind bindingState
+
+	// mock UDR (udr_policy_data_path.feature)
+	udr *udrMock
+
+	// UE policy delivery scenarios (ursp.feature)
+	ue *uePolicyWorld
+
+	// beforeServe wires extra server dependencies ahead of Start.
+	beforeServe []func(*server.Server) error
+
 	// config validation scenarios (PCF-004)
 	validated   bool
 	validateErr error
@@ -127,6 +140,9 @@ func newWorld() *world { return &world{} }
 
 func (w *world) reset() {
 	w.stop()
+	w.bind.close()
+	w.udr.close()
+	w.ue.close()
 	for i := len(w.restoreEnv) - 1; i >= 0; i-- {
 		w.restoreEnv[i]()
 	}
@@ -196,6 +212,20 @@ func (w *world) start() error {
 			return fmt.Errorf("release profile %q: %w", w.profile, err)
 		}
 		s.SetProfile(p)
+	}
+	if w.bind.bsf != nil {
+		s.WithBSFClient(&server.HTTPBSFClient{
+			BaseURL: w.bind.bsf.URL,
+			Client:  w.bind.bsf.Client(),
+			Logger:  logger,
+			PcfFqdn: w.cfg.SBI.FQDN,
+			PcfId:   w.cfg.NFInstanceID,
+		})
+	}
+	for _, wire := range w.beforeServe {
+		if err := wire(s); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -1093,6 +1123,8 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	})
 
 	// Background / Given
+	registerUEPolicySteps(sc, w)
+	registerURSPTrafficDescriptorSteps(sc, w)
 	sc.Step(`^a PCF instance with default configuration$`, w.aPCFWithDefaultConfig)
 	sc.Step(`^the PCF SBI FQDN is "([^"]*)" and it listens on a free local port$`, w.fqdnOnFreePort)
 	sc.Step(`^the PCF has no SBI FQDN configured$`, w.noFQDN)
@@ -1159,6 +1191,15 @@ func initializeScenario(sc *godog.ScenarioContext) {
 
 	// sm_policy_decision_schema.feature
 	registerSMPolicyDecisionSteps(sc, w)
+
+	// pcf_binding_endpoint.feature
+	registerPCFBindingEndpointSteps(sc, w)
+
+	// pcf_binding_recovery.feature
+	registerPCFBindingRecoverySteps(sc, w)
+
+	// udr_policy_data_path.feature
+	registerUDRPolicyDataPathSteps(sc, w)
 }
 
 func TestFeatures(t *testing.T) {

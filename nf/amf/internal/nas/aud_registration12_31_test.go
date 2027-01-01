@@ -44,7 +44,7 @@ func (s *reactSender) SendPDUSessionResourceSetupRequest(_ *amfctx.UEContext, ps
 func (s *reactSender) ActivateSMContext(_ context.Context, ref string) ([]byte, error) {
 	return []byte("n2sm-" + ref), nil
 }
-func (s *reactSender) DeleteSMContext(_ context.Context, ref string) error {
+func (s *reactSender) ReleaseSMContext(_ context.Context, ref string, _ SMContextReleaseData) error {
 	s.deleted <- ref
 	return nil
 }

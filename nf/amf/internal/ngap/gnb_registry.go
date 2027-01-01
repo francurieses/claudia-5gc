@@ -202,6 +202,7 @@ func (s *Server) markGNBReady(gnb *GNBContext) {
 	gnb.NGSetupAt = now
 	node := gnb.RANNode
 	gnb.mu.Unlock()
+	s.wakeOverload()
 
 	if node.Type != RANNodeTypeGNB {
 		return

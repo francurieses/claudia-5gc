@@ -145,7 +145,7 @@ Makefile variable `RAN` (compose profiles in parentheses):
 The mgmt-portal detects the mode at runtime from the running containers (`GET /api/v1/deployment`, override
 `PORTAL_RAN_TOOLS`) and hides the UERANSIM / PacketRusher pages when absent. The **gNBs (RAN)** page works in
 every mode because its data comes from the AMF, not from Docker: the AMF gNB registry is served on the
-management port `GET :9002/amf/v1/ran/gnbs` (plain HTTP, read-only). Commands: [`getting-started.md`](getting-started.md).
+management port `GET :9002/amf/v1/ran/gnbs` (a read-only route; the port itself is plain HTTP without authentication and also serves state-changing routes). Commands: [`getting-started.md`](getting-started.md).
 
 ## Network topology (Docker)
 
@@ -166,10 +166,13 @@ UE IP pools are per DNN (`10.60.0.0/24` internet, `10.61.0.0/24` ims, …); the 
 
 ## Ports
 
+The management, metrics, MCP, portal, observability, PostgreSQL and Redis ports are published on `127.0.0.1` only. To use them from another
+machine, open an SSH tunnel to the Docker host. The SBI, N2, N3, N4 and N32 ports are published on every interface.
+
 | Component | Service port(s) | Metrics |
 |---|---|---|
 | NRF | 8000 (SBI) | 9100 |
-| AMF | 8001 (SBI), 9002 (management API), 38412/sctp (N2) | 9101 |
+| AMF | 8001 (SBI), 9002 (management API, plain HTTP, no authentication), 38412/sctp (N2) | 9101 |
 | AUSF | 8002 | 9102 |
 | UDM | 8003 | 9103 |
 | UDR | 8005 | 9104 |
@@ -186,7 +189,7 @@ UE IP pools are per DNN (`10.60.0.0/24` internet, `10.61.0.0/24` ims, …); the 
 
 ### RAN simulator addressing
 
-No port collision exists between UERANSIM and PacketRusher: each simulator runs in its own network namespace and every gNB has its own IP. NGAP uses SCTP PPID 60 (TS 38.412 §7); GTP-U stays on 2152 (TS 29.281 §4.4.2.3).
+No port collision exists between UERANSIM and PacketRusher: each simulator runs in its own network namespace and every gNB has its own IP. NGAP uses SCTP PPID 60 (TS 38.412 §7); the AMF sets `SCTP_NODELAY` on each accepted N2 association, so small NGAP messages are sent at once; GTP-U stays on 2152 (TS 29.281 §4.4.2.3).
 
 | Endpoint | N2 (5gc-n2 / n2-net) | N3 (n3-net) | gNB ID / NCI |
 |---|---|---|---|

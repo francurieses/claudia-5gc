@@ -411,7 +411,7 @@
       "gridPos": { "h": 10, "w": 24, "x": 0, "y": 52 }
     },
     {
-      "id": 14,
+      "id": 38,
       "type": "timeseries",
       "title": "NetworkTriggeredServiceRequest UP Activation by Result",
       "description": "Paged PDU session UP re-activation outcome in the AMF on Service Request (OK = added to ICS list, REJECT = excluded by UE PDU session status, FAILURE = unknown session or SMF activation failed). TS 23.502 §4.2.3.3.",
@@ -825,6 +825,25 @@
     {"id":31,"type":"timeseries","title":"SmfRestartRecovery by Result","description":"SMF restart recovery (PFCP node-level). OK/REJECT/FAILURE. TS 23.502 §4.2.2.","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (result) (rate(fivegc_procedure_total{nf=\"SMF\",procedure=\"SmfRestartRecovery\"}[5m]))","legendFormat":"{{result}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":0,"y":150}},
     {"id":32,"type":"timeseries","title":"NetworkPDUSessionRelease by Result (AMF)","description":"AMF network-initiated PDU session release incl. restart path; FAILURE = paging failure or guard expiry.","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (result) (rate(fivegc_procedure_total{nf=\"AMF\",procedure=\"NetworkPDUSessionRelease\"}[5m]))","legendFormat":"{{result}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":12,"y":150}},
     {"id":33,"type":"timeseries","title":"RoamingRegistration by NF and Result","description":"Roaming registrations (visited AMF: OK = routed to home PLMN via vSEPP; REJECT/FAILURE) and AUSF ServingNetworkAuthorization rejects. TS 23.502 §4.2.2.2.2; TS 33.501 §6.1.2.","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (nf, procedure, result) (rate(fivegc_procedure_total{procedure=~\"RoamingRegistration|ServingNetworkAuthorization\"}[5m]))","legendFormat":"{{nf}} {{procedure}} {{result}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":0,"y":158}},
-    {"id":34,"type":"timeseries","title":"SEPP N32-f messages","description":"N32-f messages forwarded by the SEPPs (TS 29.573 §5.3).","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (nf, role) (rate(fivegc_sepp_n32f_messages_total[5m]))","legendFormat":"{{nf}} {{role}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":12,"y":158}}
+    {"id":34,"type":"timeseries","title":"SEPP N32-f messages","description":"N32-f messages forwarded by the SEPPs (TS 29.573 §5.3).","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (nf, role) (rate(fivegc_sepp_n32f_messages_total[5m]))","legendFormat":"{{nf}} {{role}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":12,"y":158}},
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "PFCP Outage: held PDU sessions, flushes and gate rejects",
+      "description": "Held = sessions RELEASING awaiting PFCP re-association; flushed = held sessions whose release started; gate rejects = CreateSMContext refused without an association. TS 23.527 \u00a74.3.3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {"expr": "max(fivegc_smf_pdu_sessions_held)", "legendFormat": "held sessions", "refId": "A"},
+        {"expr": "sum(increase(fivegc_procedure_total{nf=\"SMF\",procedure=\"PfcpHeldSessionRelease\"}[5m]))", "legendFormat": "flushed (5m)", "refId": "B"},
+        {"expr": "sum(increase(fivegc_procedure_total{nf=\"SMF\",procedure=\"PfcpAssociationGate\",result=\"REJECT\"}[5m]))", "legendFormat": "gate rejects (5m)", "refId": "C"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"lineWidth": 2}}},
+      "options": {"tooltip": {"mode": "multi"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 166}
+    },
+    {"id":36,"type":"timeseries","title":"UE Policy Delivery by Result (PCF)","description":"Terminal outcome of each UE policy delivery: OK = delivered, REJECT = rejected by the UE, FAILURE = not delivered. TS 23.502 §4.2.4.3.","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (result) (rate(fivegc_procedure_total{nf=\"PCF\",procedure=\"UEPolicyDelivery\"}[5m]))","legendFormat":"{{result}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":0,"y":174}},
+    {"id":37,"type":"timeseries","title":"UE Policy Delivery and N1 Transfer by Result (AMF)","description":"UEPolicyDelivery: OK = sent to the UE, REJECT = transfer refused, FAILURE = accepted and not delivered. Also subscribe, unsubscribe, notify and UE command rejects. TS 29.518 §5.2.2.3.","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (procedure, result) (rate(fivegc_procedure_total{nf=\"AMF\",procedure=~\"UEPolicy.*\"}[5m]))","legendFormat":"{{procedure}} {{result}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":12,"y":174}},
+    {"id":39,"type":"timeseries","title":"AMF Overload State and OVERLOAD START/STOP messages","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"max(fivegc_amf_overload_active)","legendFormat":"overload active (0/1)","refId":"A"},{"expr":"sum by (procedure, result) (increase(fivegc_procedure_total{nf=\"AMF\",procedure=~\"OverloadStart|OverloadStop\"}[5m]))","legendFormat":"{{procedure}} {{result}} (5m)","refId":"B"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":0,"y":182}},
+    {"id":40,"type":"timeseries","title":"AMF Congestion Rejects (REGISTRATION REJECT #22) by Procedure","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"sum by (procedure) (rate(fivegc_amf_overload_rejects_total[5m]))","legendFormat":"{{procedure}}","refId":"A"}],"fieldConfig":{"defaults":{"unit":"ops","custom":{"lineWidth":2}}},"options":{"tooltip":{"mode":"multi"},"legend":{"displayMode":"list","placement":"bottom"}},"gridPos":{"h":8,"w":12,"x":12,"y":182}}
   ]
 }

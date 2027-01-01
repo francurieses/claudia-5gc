@@ -122,6 +122,13 @@ func smfFailsWithCause(psi, status int, cause string) error {
 	return ntsrW.smfFailsWith(psi, status, cause)
 }
 
+func smfFailsWithUpdateError(psi, status int, cause string) error {
+	ntsrW.mu.Lock()
+	defer ntsrW.mu.Unlock()
+	ntsrW.failSpec[ntsrRef(psi)] = ntsrFailSpec{status: status, cause: cause, nested: true}
+	return nil
+}
+
 func smfFailsNoBody(psi, status int) error { return ntsrW.smfFailsWith(psi, status, "") }
 
 func errCauseString(l []nas.PDUSessionErrorCause) string {
@@ -339,6 +346,7 @@ func sessionStill(psi int) error {
 
 func initServiceAcceptSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the SMF will fail the activation of PDU session (\d+) with status (\d+) and cause "([^"]+)"$`, smfFailsWithCause)
+	sc.Step(`^the SMF will fail the activation of PDU session (\d+) with status (\d+) and SmContextUpdateError cause "([^"]+)"$`, smfFailsWithUpdateError)
 	sc.Step(`^the SMF will fail the activation of PDU session (\d+) with status (\d+) and no body$`, smfFailsNoBody)
 	sc.Step(`^the Service Accept carries a PDU session reactivation result error cause IE with entries "([^"]*)"$`, saCarriesErrorCause)
 	sc.Step(`^the Service Accept carries no PDU session reactivation result error cause IE$`, saNoErrorCause)

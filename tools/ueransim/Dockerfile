@@ -62,6 +62,16 @@ RUN wget -qO- \
 #          honoured); UE treats a barred MIB as radio link failure and sends
 #          a Mobility Registration Update (TS 38.413 §8.7.1, TS 24.501
 #          §5.5.1.3.2 f))
+#   0101 — gNB no longer terminates on AMF loss: the SCTP receiver thread
+#          catches socket errors / end of stream, reports the loss and waits to
+#          be cancelled; a send on a lost association is dropped (SIGPIPE
+#          ignored) (TS 38.413 §8.7.1)
+#   0120 — UE releases non-emergency PDU sessions locally on Registration
+#          (mobility) / Service Reject #9 and #10, so they are re-established
+#          after the new initial registration (TS 24.501 §5.5.1.3.5,
+#          §5.6.1.5, §5.1.3.2.1.2.2)
+#   0130 — URSP DNN traffic descriptor component 0x88: decode, display and
+#          rule matching (TS 24.526 §5.2)
 COPY tools/ueransim/patches/ /patches/
 RUN set -e; for p in /patches/*.patch; do \
         echo "Applying $p"; \

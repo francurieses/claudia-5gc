@@ -133,6 +133,13 @@ type Server struct {
 	// when the UE returns to CM-CONNECTED via a Service Request.
 	// Ref: TS 23.273 §7.2 steps E2–E7.
 	pendingLocPage sync.Map
+	// uePolicy delivers UE policy containers over N1; nil = UPDP transfers are
+	// answered 504. callbackClient sends the UE policy notifications.
+	uePolicy       UEPolicyDeliverer
+	callbackClient *http.Client
+	// notifyCtx bounds those notifications; Start cancels it on shutdown.
+	notifyCtx  context.Context
+	stopNotify context.CancelFunc
 	// profile is the release profile gating supportedFeatures behaviour
 	// (decision D1, dev/REL19_PROGRAM.md §2). nil behaves as rel17: a request
 	// without supportedFeatures gets a response without it.
@@ -143,6 +150,11 @@ type Server struct {
 	// onUDMDereg performs the local deregistration of a UE the UDM asked to
 	// deregister (DeregistrationNotification); wired by SetDeregistrationHandler.
 	onUDMDereg func(ctx context.Context, ue *amfctx.UEContext, deregReason, accessType string) error
+	// onSDMChange queues the am-data refresh of a ModificationNotification.
+	onSDMChange func(ctx context.Context, ue *amfctx.UEContext, chg amfctx.SDMChange) bool
+	// onSMContextStatus applies an SM context status notification from the
+	// SMF; wired by SetSMContextStatusHandler.
+	onSMContextStatus func(ctx context.Context, ue *amfctx.UEContext, psi uint8, notifyID, resourceStatus string) bool
 }
 
 // SetDeregistrationHandler wires the local deregistration run when the UDM sends
@@ -150,6 +162,21 @@ type Server struct {
 // called before Start(). Ref: TS 29.503 §5.3.2.2; TS 23.502 §4.2.2.3.3.
 func (s *Server) SetDeregistrationHandler(fn func(ctx context.Context, ue *amfctx.UEContext, deregReason, accessType string) error) {
 	s.onUDMDereg = fn
+}
+
+// SetSDMChangeHandler wires the am-data refresh run for an accepted rel19
+// ModificationNotification; fn must return at once and reports whether the
+// notification coalesced with a queued refresh. Must be called before Start().
+// Ref: TS 29.503 §5.2.2.5.2
+func (s *Server) SetSDMChangeHandler(fn func(ctx context.Context, ue *amfctx.UEContext, chg amfctx.SDMChange) (coalesced bool)) {
+	s.onSDMChange = fn
+}
+
+// SetSMContextStatusHandler wires the handling of an SM context status
+// notification; fn returns false when no PDU session matches notifyID. Must be
+// called before Start(). Ref: TS 29.502 §5.2.2.5.1.
+func (s *Server) SetSMContextStatusHandler(fn func(ctx context.Context, ue *amfctx.UEContext, psi uint8, notifyID, resourceStatus string) bool) {
+	s.onSMContextStatus = fn
 }
 
 // SetProfile wires the release profile used for supportedFeatures
@@ -202,10 +229,13 @@ func New(cfg Config, mgr *amfctx.Manager, logger *slog.Logger) (*Server, error) 
 		logger = slog.Default()
 	}
 	s := &Server{cfg: cfg, mgr: mgr, logger: logger, namfCat: NamfCommunicationCatalog()}
+	s.notifyCtx, s.stopNotify = context.WithCancel(context.Background())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer", s.handleUEContextTransfer)
 	mux.HandleFunc("POST /namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages", s.handleN1N2MessageTransfer)
+	mux.HandleFunc("POST /namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions", s.handleN1N2Subscribe)
+	mux.HandleFunc("DELETE /namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions/{subscriptionId}", s.handleN1N2Unsubscribe)
 	// Namf_Location_ProvideLocationInfo — Cell-ID positioning relay.
 	// Ref: TS 29.518 §5.5.2.4; TS 23.273 §7.2.
 	mux.HandleFunc("POST /namf-loc/v1/ue-contexts/{ueContextId}/provide-loc-info", s.handleProvideLocInfo)
@@ -219,6 +249,7 @@ func New(cfg Config, mgr *amfctx.Manager, logger *slog.Logger) (*Server, error) 
 	// UDM callbacks (deregCallbackUri / SDM callbackReference), AUD-registration-17.
 	mux.HandleFunc("POST "+UDMDeregCallbackPath+"/{supi}", s.handleUDMDeregNotify)
 	mux.HandleFunc("POST "+UDMSDMCallbackPath, s.handleUDMSDMNotify)
+	mux.HandleFunc("POST "+SMContextStatusCallbackPath+"/{supi}/{pduSessionId}/{notifyId}", s.handleSMContextStatusNotify)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -245,6 +276,7 @@ func (s *Server) HTTPHandler() http.Handler { return s.httpSrv.Handler }
 func (s *Server) Start(ctx context.Context) error {
 	go func() {
 		<-ctx.Done()
+		s.stopNotify()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = s.httpSrv.Shutdown(shutCtx)
@@ -362,6 +394,9 @@ func (s *Server) handleUEContextTransfer(w http.ResponseWriter, r *http.Request)
 // CM-CONNECTED it acknowledges direct delivery with 200.
 // Ref: TS 29.518 §5.2.2.3, TS 23.502 §4.2.3.3.
 func (s *Server) handleN1N2MessageTransfer(w http.ResponseWriter, r *http.Request) {
+	if s.handleUPDPTransfer(w, r) { // class UPDP, before the paging path
+		return
+	}
 	ueContextID := r.PathValue("ueContextId")
 	ctx := logging.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-Id"))
 	log := logging.NewProcedureLogger(ctx, s.logger, "NetworkTriggeredServiceRequest").With(
@@ -1289,34 +1324,36 @@ func (s *Server) problemParams(w http.ResponseWriter, status int, cause, detail 
 	})
 }
 
-// loadTLSConfig builds the mTLS server config (HTTP/2, h2 ALPN). Returns nil
-// when no cert/key is configured so the caller falls back to H2C (dev only).
-// Ref: TS 29.500 §4.4, TS 33.501 §13.
+// loadTLSConfig builds the mTLS server config (HTTP/2, h2 ALPN): every client
+// must present a certificate signed by caFile. Returns nil only when neither
+// cert nor key is configured, so the caller falls back to H2C (dev only); an
+// incomplete pair or an unusable caFile is an error.
+// Ref: TS 29.500 §5.1, §6.7.2, TS 33.501 §13.1.
 func loadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
-	if certFile == "" || keyFile == "" {
+	if certFile == "" && keyFile == "" {
 		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("cert_file and key_file must both be set")
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load TLS cert: %w", err)
+	}
+	caData, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read CA cert: %w", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caData) {
+		return nil, fmt.Errorf("no certs found in CA file %q", caFile)
 	}
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2"},
-	}
-	if caFile != "" {
-		caData, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, fmt.Errorf("read CA cert: %w", err)
-		}
-		caPool := x509.NewCertPool()
-		if !caPool.AppendCertsFromPEM(caData) {
-			return nil, fmt.Errorf("no certs found in CA file %s", caFile)
-		}
-		// Mutual TLS — verify the client (new AMF) certificate. TS 33.501 §13.
-		tlsCfg.ClientCAs = caPool
-		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 	return tlsCfg, nil
 }

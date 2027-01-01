@@ -177,7 +177,7 @@ container to the UE.
 
 | Command | Scenario |
 |---------|----------|
-| `make ueransim-ursp` | **With URSP** — AMF fetches URSP over N15 and delivers it via DL NAS Transport (payload container type `0x05`, a MANAGE UE POLICY COMMAND per TS 24.501 Annex D) |
+| `make ueransim-ursp` | **With URSP** — AMF creates the N15 association and relays the URSP the PCF pushes, in DL NAS Transport (payload container type `0x05`, a MANAGE UE POLICY COMMAND per TS 24.501 Annex D) |
 | `make ueransim-no-ursp` | **Without URSP** — AMF makes no N15 call and delivers no UE policy container; the rest of the core runs identically |
 
 Both accept `UE_COUNT=N`. The PCF keeps serving SM policy (N7) in both scenarios;
@@ -223,6 +223,20 @@ need URSP on, so run them after `make ueransim-ursp`.
 
 The AMF config (`nf/amf/config/dev.yaml`) exposes a `security:` block with optional
 overrides for development and Wireshark tracing. **Never enable these in production.**
+
+### `expose_nas_keys` — NAS key export for Wireshark
+
+```yaml
+# nf/amf/config/dev.yaml
+security:
+  expose_nas_keys: true   # default: false
+```
+
+When on, `GET :9002/amf/v1/ue-contexts/{supi}/nas-keys` returns the UE's NAS keys to anyone who
+can reach the port; the AMF logs a warning at start-up and on every read. When off, the path
+answers 404. The env variable `AMF_EXPOSE_NAS_KEYS` overrides the file; `docker-compose.yml`
+does not pass it, so on a compose stack edit the file and run `docker compose restart amf`. Turn
+it off again afterwards. The rest of port 9002 is plain HTTP without authentication either way.
 
 ### `null_ciphering` — NEA0 no-encryption mode
 

@@ -37,6 +37,17 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 - **Try**: `curl -X DELETE http://localhost:9002/amf/v1/ue-contexts/$SUPI`, or Portal → Sessions → force deregister.
 - **Limits**: automatic UE re-registration needs the patched UERANSIM image built by this repo.
 
+### Subscription changes applied to registered UEs
+- **What**: when the UDM notifies a change of access and mobility data, the AMF re-reads it and applies it: the UE aggregate maximum bit rate is sent to the gNB; a changed slice subscription is sent to the UE with a Configuration Update Command and sessions on removed slices are released; a UE with NR restricted or with no slice left is de-registered. A CM-IDLE UE gets the change at its next contact. `rel19` release profile only.
+- **Spec**: TS 23.502 §4.5.1, §4.2.4.2; TS 29.503 §5.2.2.5.2.
+- **Limits**: the notification is triggered through the UDM's internal data-change endpoint (the portal does not call it). Live-validated for a bit rate change and the removal of one slice; slice-specific authentication, RAT restriction, CM-IDLE delivery and an empty subscription are covered by automated tests only. Restrictions are not passed on to the gNB.
+
+### AMF overload control
+- **What**: when too many initial messages arrive in a time window, the AMF asks the gNBs to restrict signalling (Overload Start / Stop) and answers new registrations with a congestion reject (5GMM cause #22) and a back-off timer (T3346). Emergency, high priority and mobile-terminated access and already connected UEs are not rejected. Off by default.
+- **Spec**: TS 38.413 §8.7.7, §8.7.8; TS 23.501 §5.19; TS 24.501 §5.3.9.
+- **Try**: set `overload_control.start_threshold` in the AMF config (see [`configuration.md`](configuration.md)) and restart the AMF.
+- **Limits**: the load measure is the message count only; no per-slice or per-DNN congestion control. The bundled simulator does not apply the gNB restriction or the back-off value.
+
 ### UE context transfer (inter-AMF)
 - **What**: the old-AMF side of UE context transfer over `Namf_Communication`.
 - **Spec**: TS 29.518 §5.3.2.
@@ -53,17 +64,19 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
   docker exec ueransim-ue nr-cli imsi-001010000000001 -e "ps-release 1"
   ```
   then `ping -I uesimtun0 172.30.3.100` from the UE container.
+- **SM context status notification**: when the SMF releases an SM context on its own (for example after a user-plane outage), it notifies the AMF, which drops the PDU session (`rel19` release profile).
+- **SM context release**: the AMF releases it at the SMF with `POST /nsmf-pdusession/v1/sm-contexts/{ref}/release` and a release cause; with the `rel17` release profile it keeps the legacy `DELETE`. Details: [PduSessionRelease](procedures/PduSessionRelease.md).
 
 ### PDU session modification (QoS)
 - **What**: UE-requested and network-initiated 5QI / AMBR changes across SMF, PCF, UPF and AMF.
 - **Spec**: TS 23.502 §4.3.3.2, TS 23.501 §5.7, TS 29.512 §5.2.2.3.
-- **Try**: `curl -sk -X POST https://localhost:8004/nsmf-management/v1/sessions/1/qos -H 'Content-Type: application/json' -d '{"5qi":7,"reason":"upgrade"}'`
+- **Try**: `curl -s --http2 --cacert pki/ca.crt --cert pki/amf.crt --key pki/amf.key -X POST https://localhost:8004/nsmf-management/v1/sessions/1/qos -H 'Content-Type: application/json' -d '{"5qi":7,"reason":"upgrade"}'`
 - **Note**: 5QI precedence is PCF override > subscription (UDM) > operator default.
 
 ### QoS policy enforcement
 - **What**: PCF authorises 5QI and Session-AMBR; the SMF installs them in the UPF as QERs.
 - **Spec**: TS 23.501 §5.7, TS 29.512, TS 29.244 §7.5.2.5.
-- **Try**: `curl -sk https://localhost:8004/nsmf-management/v1/sessions | jq`
+- **Try**: `curl -s --http2 --cacert pki/ca.crt --cert pki/amf.crt --key pki/amf.key https://localhost:8004/nsmf-management/v1/sessions | jq`
 
 ### Session-AMBR enforcement
 - **What**: the UPF polices uplink and downlink to the Session-AMBR (token-bucket, drop-based) using several QERs per session.
@@ -95,10 +108,10 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 ## Policy
 
 ### URSP policy delivery
-- **What**: UE Route Selection Policy delivered through UE policy delivery (DL NAS Transport, MANAGE UE POLICY COMMAND). Push on demand, per subscriber.
-- **Spec**: TS 24.526, TS 29.525, TS 24.501 Annex D.
+- **What**: UE Route Selection Policy delivered through UE policy delivery (DL NAS Transport, MANAGE UE POLICY COMMAND). The PCF sends it through the AMF and supervises the answer of the UE. Push on demand, per subscriber. Off by default.
+- **Spec**: TS 23.502 §4.2.4.3, TS 24.526, TS 29.525, TS 29.518, TS 24.501 Annex D.
 - **Try**: `make validate-ursp`, or `curl -X POST http://localhost:9002/amf/v1/ue-contexts/$SUPI/push-policies`; or Portal → Policies.
-- **Limits**: stock UERANSIM has no URSP support; use the patched image (`make ueransim`).
+- **Limits**: enable it with `URSP_ENABLED=true` on the AMF; stock UERANSIM has no URSP support, use the patched image (`make ueransim-ursp`). AMF and PCF can be upgraded in any order; a rule that cannot be encoded as configured is left out with a warning.
 
 ### Network-triggered additional PDU session
 - **What**: the network steers a UE to open an additional session by delivering a URSP rule plus a DNN-scoped QoS override.
@@ -124,7 +137,8 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 - **What**: source/target gNB handover through the AMF (preparation, command, notify) with SMF involvement and user-plane switch.
 - **Spec**: TS 23.502 §4.9.1.3.
 - **Try**: `make handover-n2-test` or Portal → PacketRusher → N2.
-- **Limits**: indirect data forwarding and End Marker are not implemented.
+- **Failures**: a rejected or aborted preparation gives one answer to the source gNB and releases the target; the UE and its sessions stay on the source.
+- **Limits**: indirect data forwarding, End Marker and HANDOVER CANCEL are not implemented.
 
 ### Paging and network-triggered service request
 - **What**: a downlink-data trigger makes the AMF page a CM-IDLE UE; the UE answers with a Service Request and the user plane is restored.
@@ -172,7 +186,7 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 - **Spec**: TS 29.244 §5.2.2.4, §7.5.5.
 
 ### PFCP node-level recovery
-- **What**: the SMF supervises the UPF with Association Setup and heartbeats; after a UPF restart it releases stale sessions so UEs re-establish.
+- **What**: the SMF supervises the UPF with Association Setup and heartbeats. After a UPF restart, or once the UPF is reachable again after an outage, it releases the affected sessions so UEs (idle ones are paged) re-establish them. New sessions are refused while the UPF is not associated.
 - **Spec**: TS 29.244 §6.2, TS 23.007 §19A.
 - **Try**: `make ueransim UE_COUNT=1`, then `SERVICES=upf make services-restart-check`.
 - **Limits**: sessions are released, not restored.
@@ -184,6 +198,11 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 ### Throughput benchmarking
 - **What**: bench tooling and a tuned zero-allocation GTP-U datapath. Headline figures are in [`performance/summary.md`](performance/summary.md).
 - **Try**: `make perf-up`, then `make perf-dn` / `make perf-multi-ue` / `make perf-bench`.
+
+### Control-plane load and soak testing
+- **What**: test tooling that registers many simulated UEs with a PDU session (load) or keeps them cycling for hours (soak), and reports latency, failures, leftover contexts and resource growth. Method and results are in the [members documentation](https://www.claudia5gc.dev/docs/members/).
+- **Try**: `make up-obs MCP=on && make ran-up RAN=packetrusher PR_SCENARIO=none`, then `make load-test` or `make soak-test`; `make load-test-cleanup` after a killed run.
+- **Limits**: a capacity check on one host with a simulator, not a conformance check.
 
 ### SBI feature negotiation
 - **What**: AMF, SMF, AUSF, UDM, NEF, BSF, SMSF, LMF, NSSF, PCF, NRF and UDR negotiate the SBI `supportedFeatures` bitmask per API (intersection of both sides). On by default (`rel19` is the default release profile); `release.profile: rel17` (or `NF_RELEASE_PROFILE=rel17`) restores the frozen legacy behaviour, which keeps the previous messages byte for byte. The BSF, SMSF, LMF, NSSF and PCF producers answer the intersection too (the PCF on SM policy, AM policy, UE policy and application-session creation); none of them implements an optional feature yet, so under `rel19` they offer `"0"`. The NRF implements the Service-Map feature and reports its own feature set (`"1"` for NF management, `"20"` for discovery) in `nrfSupportedFeatures`; the UDR offers `"0"`.
@@ -212,6 +231,10 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 - **Roaming partners**: the default core ships with no partner; add one through the roaming partners file (`ROAMING_PARTNERS_FILE`) or the portal Roaming page, with per-PLMN N32 trust anchors separate from the SBI CA. Checklist: [`n32-interop-profile.md`](n32-interop-profile.md). PRINS-only partners cannot interwork.
 - **Roaming registration**: a UE of a foreign home PLMN (AMF `roaming:` block) is authenticated by the home AUSF/UDM through the SEPP; `make roaming-e2e` (live-validated against the test home PLMN 001/02). Home-routed PDU sessions (V-SMF/H-SMF over N16, V-UPF/H-UPF over N9) are live-validated against the same test home network. Guide: [`roaming.md`](roaming.md); config keys: [`configuration.md`](configuration.md).
 
+### UERANSIM recovery after an AMF restart
+- **What**: the patched simulator survives an AMF restart without a container restart: the gNB redoes NG Setup, the UE registers again and re-establishes its configured PDU sessions (about 10 s).
+- **Try**: `make ueransim UE_COUNT=1`, then `SERVICES=amf make services-restart-check`.
+
 ## Tooling
 
 ### Management portal
@@ -228,6 +251,97 @@ Each feature lists: what it does · the 3GPP reference · how to try it · limit
 Sequence diagrams, information elements, error cases, clause-level conformance and validation
 recipes for each procedure are part of the **members documentation**
 (<https://www.claudia5gc.dev/docs/members/>).
+
+## v3.2.0 release notes
+
+Changes since v3.1.1. Rel-19 stays the default release profile. Some defaults are stricter than
+before: read the upgrade notes first.
+
+### New features
+
+- **UE policy delivery over N1N2MessageTransfer**: the PCF pushes the UE policy (URSP) through
+  the AMF's standard communication service, and the UE's answer returns to the PCF. Older AMFs
+  and PCFs keep the previous path [TS 23.502 §4.2.4.3; TS 29.525 §4.2.2; TS 24.501 Annex D].
+- **Subscription changes applied to registered UEs** (`rel19`): on a UDM notification the AMF
+  updates the UE-AMBR at the gNB, sends the new slices to the UE and releases sessions on
+  removed slices [TS 23.502 §4.5.1, §4.2.4.2].
+- **AMF overload control**, off by default: Overload Start / Stop towards the gNBs, and new
+  registrations rejected with cause #22 and a back-off timer while overloaded
+  [TS 38.413 §8.7.7, §8.7.8; TS 24.501 §5.3.9].
+- **N2 handover failure and cancellation**: a failed or aborted handover is answered to the
+  source gNB, and the resources prepared at the target and in the SMF are released
+  [TS 38.413 §8.4.1.3, §8.4.2.3].
+- **UPF outage handling**: after an outage, sessions are released once the UPF is associated
+  again, idle UEs are paged, and the UEs re-establish them. New sessions are refused while the
+  UPF is not associated [TS 23.527 §4.3.3].
+- **SM context release and status notification** (`rel19`): the AMF releases with the standard
+  `release` operation and a cause, and the SMF tells the AMF when it releases a session on its
+  own [TS 29.502 §5.2.2.4, §5.2.2.5].
+- **DNN checks**: an unknown or unsubscribed DNN is rejected with 5GSM cause #27
+  [TS 24.501 §6.4.1.4.1].
+- **Served tracking areas**: NG Setup is rejected when the AMF serves none of the gNB's tracking
+  areas, and registration from an unserved area is rejected with cause #15
+  [TS 38.413 §8.7.1.3; TS 24.501 §5.5.1.2.5].
+- **Load and soak tests**: `make load-test` and `make soak-test` report latency, failures,
+  leftover contexts and resource growth.
+
+The roaming registration and home-routed PDU session support described under
+"Roaming (SEPP)" was already in the v3.1.1 code, but its notes did not mention it.
+
+### Security
+
+- **Client certificates on every SBI server**: UDR, UDM, AUSF and SMF now require one, like the
+  other NFs. An incomplete TLS configuration stops with an error instead of falling back to
+  cleartext [TS 33.501 §13.1].
+- **Subscriber keys are never returned**: the portal and the MCP server only say whether K and
+  OPc are set [TS 33.501 §5.8.1].
+- **NAS key export is off by default**, and the AMF no longer logs NAS keys
+  [TS 33.501 §6.2].
+- **Operator and database ports are published on `127.0.0.1` only** by docker-compose.
+
+### Improvements and fixes
+
+- **Lower registration latency**: small N2 messages no longer wait for the gNB's delayed
+  acknowledgement. With 200 cycling UEs, the core's share of the registration time went from
+  235 to 30 ms (p95) [TS 38.412 §7].
+- **URSP**: DNN traffic descriptors are encoded; before, such a rule matched all traffic
+  [TS 24.526 §5.2].
+- **AF QoS sessions**: creating one through the NEF no longer fails with error 500, and a PCF
+  restart no longer leaves a stale binding in the BSF [TS 29.521 §4.2.2.2].
+- **Subscription change notifications** from the UDM now reach the AMF; before, they failed TLS
+  verification.
+- **Policy data paths** follow the specification; the previous paths still work but are
+  deprecated [TS 29.519 §5.2.4, §5.2.5].
+- **Service Accept error causes**: more SMF causes are mapped to their own 5GMM cause
+  [TS 24.501 §5.6.1.4.1].
+- **UERANSIM**: after an AMF restart the UE registers again and re-establishes its PDU sessions
+  without a container restart. This removes a known limit of v3.1.0.
+
+### Validation
+
+A 12-hour run with 200 cycling UEs completed 133,000 registrations, PDU sessions, service
+requests, Xn handovers and N2 handovers each, with no failure, no context left over and no
+memory growth. It used a simulator on one host and is not a conformance test.
+
+### Upgrade notes
+
+- **Tracking areas**: list every TAC your gNBs broadcast in `served_tacs` in the AMF
+  configuration. Only TAC 1 is served by default, and other gNBs fail NG Setup.
+- **SBI clients**: external tools that call the UDR, UDM, AUSF or SMF need a client certificate
+  signed by the configured CA.
+- **Remote access**: the portal, MCP server, Grafana, Prometheus, metrics, PostgreSQL and Redis
+  ports are no longer reachable from other machines. Use an SSH tunnel to the Docker host.
+- **Subscriber API**: `k` and `opc` are replaced by `k_set` and `opc_set` in the answers. An
+  empty key in an update keeps the stored one.
+- **NAS keys for Wireshark**: set `AMF_EXPOSE_NAS_KEYS=true`, on a test system only.
+
+### Known limits
+
+- The AMF management API on port 9002 and the portal have no authentication. Keep them on the
+  host or on a trusted network.
+- Subscription changes: slice-specific authentication, RAT restriction and delivery to idle UEs
+  are covered by automated tests only.
+- The bundled simulator does not apply the overload restriction or the back-off timer.
 
 ## v3.1.1 release notes
 

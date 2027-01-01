@@ -119,7 +119,18 @@ func (u *UEContext) MarkSecureExchange() {
 func (u *UEContext) ResetSecureExchange() {
 	u.secCtxMu.Lock()
 	u.secureExchange = false
+	u.reattachUnproven = true
 	u.secCtxMu.Unlock()
+}
+
+// TakeReattachProof reports, once per new N1 NAS signalling connection, that the caller
+// holds the first integrity verified uplink message of it. Ref: TS 24.501 §4.4.4.3
+func (u *UEContext) TakeReattachProof() bool {
+	u.secCtxMu.Lock()
+	defer u.secCtxMu.Unlock()
+	first := u.reattachUnproven
+	u.reattachUnproven = false
+	return first
 }
 
 // SecureExchangeEstablished reports whether the secure exchange of NAS messages
